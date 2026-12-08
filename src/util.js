@@ -37,6 +37,20 @@ export function oneLine(s) {
   return String(s ?? '').replace(/[\r\n]+/g, ' | ').slice(0, 500);
 }
 
+/**
+ * Rate-limit key from an X-Forwarded-For header (TRUST_PROXY=1 mode).
+ * The LAST hop is the one appended by the reverse proxy closest to us;
+ * leftmost entries are client-controlled and trivially spoofed, so they
+ * must never be trusted for rate limiting. Returns null if absent/garbage
+ * (caller falls back to the socket address).
+ */
+export function clientIpFromXff(xff) {
+  if (typeof xff !== 'string' || xff.length === 0) return null;
+  const hops = xff.split(',');
+  const last = hops[hops.length - 1].trim();
+  return last || null;
+}
+
 export function httpError(status, message, extra = undefined) {
   const err = new Error(message);
   err.status = status;

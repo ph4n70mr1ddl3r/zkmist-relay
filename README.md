@@ -56,7 +56,7 @@ Claimant (local)                    This relay                          Base mai
 | Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
 | Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
 | Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
-| Stuck txs | Same-nonce fee escalation (up to 3 bumps ×1.3) |
+| Stuck txs | Same-nonce fee escalation (fees raised to 1.3×/1.6×/1.9× of the original, max 3 bumps); escalation stops early if the nullifier turns up claimed on-chain |
 | Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations` |
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
 | Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted |
@@ -138,7 +138,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `MIN_RELAY_BALANCE_ETH` | `0.02` | Below this, new claims are refused with a donate hint |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window) |
-| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (honors `X-Forwarded-For` for rate limiting) |
+| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended) — leftmost entries are client-controlled and never trusted. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
@@ -153,7 +153,9 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` states need
   the nullifier checked on-chain; `failed` with "out of gas" means: ask for donations.
 - **Interrupted txs**: on restart, the relay re-queues unfinished work and waits for receipts of
-  already-broadcast txs (60s), then marks them `unknown` — never double-sends a nullifier.
+  already-broadcast txs (60s), then marks them `unknown` — never double-sends a nullifier. Broadcast
+  tx hashes are flushed to disk synchronously at send time, so even a hard crash mid-broadcast is
+  recovered correctly.
 - **Sweep / rotate key**: the wallet is a plain EOA — `cast send` from it to move ETH (stop the
   relay first so nothing is mid-flight). ERC-20s mistakenly sent there must be swept manually
   (`cast send <token> "transfer(address,uint256)" …`).

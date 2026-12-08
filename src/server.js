@@ -12,7 +12,7 @@ import http from 'node:http';
 import { createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
 import { base } from 'viem/chains';
 import { loadEnvFile, loadConfig } from './config.js';
-import { setLogLevel, log, oneLine, jsonSafe, httpError } from './util.js';
+import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff } from './util.js';
 import { JsonStore } from './store.js';
 import { DonationTracker } from './donations.js';
 import { Relayer } from './relayer.js';
@@ -168,8 +168,10 @@ setInterval(() => {
 
 function requestIp(req) {
   if (config.trustProxy) {
-    const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.length > 0) return xff.split(',')[0].trim();
+    // LAST hop only — leftmost XFF entries are client-controlled and would
+    // let an attacker rotate rate-limit keys at will (see clientIpFromXff).
+    const xffIp = clientIpFromXff(req.headers['x-forwarded-for']);
+    if (xffIp) return xffIp;
   }
   return req.socket.remoteAddress ?? 'unknown';
 }
@@ -275,6 +277,25 @@ async function handleClaimPost(req, res) {
     throw httpError(429, 'rate limit exceeded — try again later (also consider running the zkmist CLI yourself and paying your own gas, or use another relay)');
   }
 
+  // Cheap load-shedding BEFORE parsing the body or touching the RPC — a full
+  // queue or an unfunded relay can't serve anyone, so say so immediately.
+  if (relayer.queue.length >= config.maxQueue) {
+    throw httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, {
+      retryAfterSeconds: 60,
+    });
+  }
+  // Donation circuit-breaker: don't queue work we can't pay for.
+  if (!config.dryRun && relayer.needsDonations()) {
+    throw httpError(
+      503,
+      'relay is out of gas — submission refused to avoid wasting your time; please donate ETH to keep free claims running',
+      {
+        donateAddress: config.relayAddress,
+        donateUrl: BASESCAN_ADDR_URL + config.relayAddress,
+      }
+    );
+  }
+
   const raw = await readBody(req);
   let body;
   try {
@@ -341,18 +362,6 @@ async function handleClaimPost(req, res) {
     throw httpError(409, 'nullifier has already been claimed on-chain');
   }
 
-  // Donation circuit-breaker: don't queue work we can't pay for.
-  if (!config.dryRun && relayer.needsDonations()) {
-    throw httpError(
-      503,
-      'relay is out of gas — submission refused to avoid wasting your time; please donate ETH to keep free claims running',
-      {
-        donateAddress: config.relayAddress,
-        donateUrl: BASESCAN_ADDR_URL + config.relayAddress,
-      }
-    );
-  }
-
   // Gas simulation — invalid proofs are rejected here, free of charge.
   const sim = await relayer.simulate(claim);
   if (!sim.ok) {
@@ -376,12 +385,6 @@ async function handleClaimPost(req, res) {
         'relay is in DRY_RUN — the claim would be submitted for free on the live relay; nothing was broadcast',
     });
     return;
-  }
-
-  if (relayer.queue.length >= config.maxQueue) {
-    throw httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, {
-      retryAfterSeconds: 60,
-    });
   }
 
   const rec = relayer.enqueue(claim, sim.calldata, sim);

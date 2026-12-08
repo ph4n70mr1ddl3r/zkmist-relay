@@ -396,7 +396,7 @@ export class Relayer {
       rec.txHash = hash;
       rec.nonce = nonce;
       rec.attempts = attempt + 1;
-      this.#save();
+      this.#save(true); // txHash MUST be on disk before waiting for the receipt
       log('info', 'claim tx broadcast', {
         id: rec.id,
         txHash: hash,
@@ -413,6 +413,29 @@ export class Relayer {
         this.#finalize(rec, receipt);
         return;
       } catch {
+        // The watched hash didn't confirm in time — but an earlier same-nonce
+        // tx may have landed instead. Check the chain before paying to bump.
+        let claimedAnyway = false;
+        try {
+          claimedAnyway = await this.publicClient.readContract({
+            address: AIRDROP_ADDRESS,
+            abi: AIRDROP_VIEW_ABI,
+            functionName: 'isClaimed',
+            args: [rec.nullifier],
+          });
+        } catch { /* RPC hiccup — assume not claimed, keep escalating */ }
+        if (claimedAnyway === true) {
+          rec.state = 'unknown';
+          rec.error =
+            'nullifier is now claimed on-chain, but which tx confirmed is ambiguous (same-nonce replacements raced, or the claim landed via another route) — look up this nonce on basescan';
+          this.#save();
+          log('info', 'nullifier claimed while waiting — stopped escalating', {
+            id: rec.id,
+            nonce,
+            nullifier: rec.nullifier,
+          });
+          return;
+        }
         if (attempt < MAX_FEE_ESCALATIONS) {
           log('warn', 'tx not confirmed in time — escalating fees', { id: rec.id, txHash: hash });
           continue;
@@ -424,6 +447,20 @@ export class Relayer {
         log('warn', 'claim ended unknown after escalations', { id: rec.id, txHash: hash });
         return;
       }
+    }
+
+    // Loop exhausted without a terminal state (e.g. every fee-bump replacement
+    // was rejected because the original tx already mined). Never leave a
+    // record stuck in 'pending' — recovery only runs at boot.
+    if (!TERMINAL_STATES.has(rec.state)) {
+      rec.state = 'unknown';
+      rec.error =
+        'fee-bump replacements were rejected after the receipt wait — the original tx may still have landed; check the nullifier on-chain (isClaimed) before retrying';
+      this.#save();
+      log('warn', 'escalation loop exhausted with non-terminal state', {
+        id: rec.id,
+        txHash: rec.txHash,
+      });
     }
   }
 
@@ -449,7 +486,7 @@ export class Relayer {
       rec.error = 'transaction reverted on-chain (should be impossible — simulation passed; please report)';
       log('error', 'claim tx reverted on-chain', { id: rec.id, txHash: rec.txHash });
     }
-    this.#save();
+    this.#save(true); // terminal state — persist synchronously
     this.#prune();
   }
 
@@ -464,9 +501,17 @@ export class Relayer {
     }
   }
 
-  #save() {
+  #save(immediate = false) {
     this.store.data.submissions = [...this.records.values()].slice(-MAX_PERSISTED_RECORDS);
-    this.store.scheduleSave();
+    if (immediate) {
+      // Crash-safety: broadcast state (txHash/nonce) and terminal states must
+      // hit disk synchronously — the 200ms debounce leaves a window where a
+      // crash would lose the txHash and cause a duplicate broadcast on restart.
+      this.store.scheduleSave();
+      this.store.flush();
+    } else {
+      this.store.scheduleSave();
+    }
   }
 
   stats() {
