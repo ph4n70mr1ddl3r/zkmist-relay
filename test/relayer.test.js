@@ -92,6 +92,42 @@ function makeRelayer(clients, store) {
   });
 }
 
+test('lifetime gas total survives record pruning (persisted running total)', async () => {
+  const store = fakeStore();
+  const clients = makeClients({ receiptMode: 'receipt' });
+  const relayer = makeRelayer(clients, store);
+
+  // Just above MAX_PERSISTED_RECORDS (1000): the oldest mined records get
+  // pruned, but every tx's gas must stay in the lifetime total.
+  const N = 1005;
+  for (let i = 1; i <= N; i++) {
+    relayer.enqueue(
+      { ...CLAIM, nullifier: '0x' + BigInt(i).toString(16).padStart(64, '0') },
+      '0xdead',
+      { gasEstimate: 404_000n }
+    );
+  }
+  await until(
+    () =>
+      relayer.stats().queued === 0 &&
+      relayer.stats().pending === 0 &&
+      relayer.stats().totalTracked <= 1000,
+    10_000
+  );
+
+  assert.equal(relayer.stats().mined, 1000, 'records pruned down to the cap');
+  assert.equal(
+    relayer.stats().gasSpentWei,
+    (404_000n * 10n * BigInt(N)).toString(),
+    'gas total must count ALL txs ever mined, not just surviving records'
+  );
+  assert.equal(
+    store.data.totalGasSpentWei,
+    (404_000n * 10n * BigInt(N)).toString(),
+    'lifetime total must be persisted, not recomputed from records'
+  );
+});
+
 async function until(fn, ms = 3000) {
   const deadline = Date.now() + ms;
   while (!fn()) {

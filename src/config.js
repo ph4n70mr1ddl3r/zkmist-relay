@@ -16,8 +16,13 @@ export function loadEnvFile() {
   }
   try {
     process.loadEnvFile();
-  } catch {
-    /* no .env file — fine, rely on real env vars */
+  } catch (e) {
+    if (e?.code === 'ENOENT') return; // no .env file — fine, rely on real env vars
+    // The file EXISTS but could not be applied (unreadable, not a regular
+    // file, …). A silently-unread .env looks like broken config — warn.
+    log('warn', '.env exists but could NOT be loaded — its settings are IGNORED; fix the file or export env vars directly', {
+      error: oneLine(e?.message ?? String(e)),
+    });
   }
 }
 

@@ -79,12 +79,31 @@ export class Relayer {
       if (!rec || typeof rec.id !== 'string' || typeof rec.nullifier !== 'string') continue;
       this.records.set(rec.id, rec);
       if (!this.byNullifier.has(rec.nullifier)) this.byNullifier.set(rec.nullifier, rec.id);
-      if (rec.gasUsed != null && rec.effectiveGasPriceWei != null) {
-        // Mined and on-chain-reverted txs both burn real gas — count both.
-        this.gasSpentWei += BigInt(rec.gasUsed) * BigInt(rec.effectiveGasPriceWei);
-      }
     }
-    log('info', 'relayer state loaded', { records: this.records.size });
+    // Lifetime gas accounting: a running total persisted in the store, so
+    // pruning terminal records or restarting never loses spent-gas history.
+    // Mined and on-chain-reverted txs both burn real gas — totals include both.
+    const stored = this.store.data.totalGasSpentWei;
+    if (typeof stored === 'string' && /^\d+$/.test(stored)) {
+      this.gasSpentWei = BigInt(stored);
+    } else {
+      // Legacy ledger without a lifetime total: seed it once from per-record
+      // gas (best available estimate) and persist the migration immediately
+      // so the first prune can't drop history.
+      let seed = 0n;
+      for (const rec of this.store.data.submissions) {
+        if (rec?.gasUsed != null && rec?.effectiveGasPriceWei != null) {
+          seed += BigInt(rec.gasUsed) * BigInt(rec.effectiveGasPriceWei);
+        }
+      }
+      this.gasSpentWei = seed;
+      this.store.data.totalGasSpentWei = seed.toString();
+      this.store.scheduleSave?.();
+    }
+    log('info', 'relayer state loaded', {
+      records: this.records.size,
+      gasSpentEth: Number(formatEther(this.gasSpentWei)),
+    });
   }
 
   /** Boot recovery: re-queue unfinished work; resolve interrupted pending txs. */
@@ -507,8 +526,10 @@ export class Relayer {
     rec.gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : null;
     rec.effectiveGasPriceWei = receipt.effectiveGasPrice ? receipt.effectiveGasPrice.toString() : null;
     rec.txHash = receipt.transactionHash;
-    // Mined and reverted receipts both burn real gas — account for both.
+    // Mined and reverted receipts both burn real gas — account for both and
+    // advance the persisted lifetime total (survives pruning and restarts).
     this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);
+    this.store.data.totalGasSpentWei = this.gasSpentWei.toString();
     if (receipt.status === 'success') {
       rec.state = 'mined';
       rec.minedAt = new Date().toISOString();

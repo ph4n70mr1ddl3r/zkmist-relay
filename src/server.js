@@ -718,7 +718,10 @@ function shutdown(signal) {
   tracker.stop();
   submissionsStore.flush();
   donationsStore.flush();
-  setTimeout(() => process.exit(0), 3000).unref?.();
+  // Deliberately NOT unref'd: this is the last-resort hard exit. If an
+  // in-flight request keeps the event loop alive past server.close, the
+  // process must still die instead of lingering until requestTimeout.
+  setTimeout(() => process.exit(0), 3000);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
