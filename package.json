@@ -1,0 +1,28 @@
+{
+  "name": "zkmist-relay",
+  "version": "1.0.0",
+  "description": "Free-claim gas relay for the ZKMist (ZKM) privacy-preserving airdrop on Base. Anyone can claim for free; anyone can donate ETH to fund gas.",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "start:dry-run": "DRY_RUN=1 node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "zkmist",
+    "zkm",
+    "airdrop",
+    "relayer",
+    "base",
+    "zk",
+    "halo2"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "viem": "^2.21.0"
+  }
+}

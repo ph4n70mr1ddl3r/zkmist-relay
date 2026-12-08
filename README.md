@@ -1,0 +1,200 @@
+# zkmist-relay — Free Claims for Everyone, Funded by Donations
+
+A **permissionless gas relay** for [ZKMist (ZKM)](https://github.com/ph4n70mr1ddl3r/zkmist) — the
+fully community-owned, privacy-preserving airdrop on Base.
+
+- 🪂 **Anyone can claim for free** — POST your proof file, the relay pays all gas and submits
+  `ZKMAirdrop.claim(proof, nullifier, recipient)` on Base mainnet. You keep 10,000 ZKM.
+- 💜 **Anyone can donate gas** — send native ETH on Base straight to the relay wallet.
+  No permission, no custodian logic, no accounts. Every wei goes to funding free claims.
+- 🔒 **The relay cannot steal anything** — `recipient`, `nullifier`, and the Merkle root are bound
+  *inside* the Halo2-ZK proof. A relay can only choose *when/whether* to broadcast, never *who gets paid*.
+
+> Unofficial community infrastructure. ZKMist contracts are **immutable and unaudited** — read the
+> upstream [SECURITY.md](https://github.com/ph4n70mr1ddl3r/zkmist/blob/main/SECURITY.md) before claiming.
+
+---
+
+## Pinned on-chain facts (immutable)
+
+| Component | Value |
+|---|---|
+| Chain | Base mainnet (chain ID `8453`) |
+| ZKMAirdrop | [`0x4c750652C84Ce52215c093Bd693f63DefDbAe14a`](https://basescan.org/address/0x4c750652C84Ce52215c093Bd693f63DefDbAe14a) |
+| ZKMToken | [`0xdd602129a871558d83c2517dc0e891db8f7efe0e`](https://basescan.org/address/0xdd602129a871558d83c2517dc0e891db8f7efe0e) |
+| Claim | `claim(bytes proof, bytes32 nullifier, address recipient)` — selector `0x49ea6e7d` |
+| Per claim | 10,000 ZKM, ~404k total tx gas |
+| Window | until `2027-01-01T00:00:00Z` or 1,000,000 claims |
+
+At boot the relay **verifies it is talking to the real deployment** (chain ID + on-chain
+`merkleRoot` must match the pinned `0x00cf0f…c0ba`) and refuses to start otherwise.
+
+---
+
+## How it works
+
+```
+Claimant (local)                    This relay                          Base mainnet
+  │                                   │                                    │
+  │ zkmist prove  →  proof.json       │                                    │
+  │  (recipient bound in ZK proof)    │                                    │
+  │  POST /api/claim ───────────────▶ │ validate (CLI-mirroring)           │
+  │                                   │ eth_call simulation (free)         │
+  │                                   │ queue → sign → broadcast ────────▶ │ claim() — relay pays gas
+  │  ◀── {id, statusUrl} ──────────── │                                    │ mints 10,000 ZKM → recipient
+  │  GET /api/claim/:id  … mined ✅    │                                    │
+  │                                   │                                    │
+  Donor ─── send ETH on Base ────────▶│ relay wallet balance ↑             │
+```
+
+### Safety design
+
+| Layer | Mechanism |
+|---|---|
+| Proof tampering | Impossible to redirect funds — public inputs are constrained by the circuit |
+| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`) |
+| Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
+| Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
+| Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
+| Stuck txs | Same-nonce fee escalation (up to 3 bumps ×1.3) |
+| Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations` |
+| Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
+| Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted |
+
+### What the relay learns about you (be aware)
+
+Your proof contains your `nullifier` and `recipient`, so the operator of any relay learns those plus
+your submission timing (and IP, unless you use Tor/VPN — **this relay does not log IPs**, but treat
+all infrastructure as untrusted). If that bothers you, submit yourself with `zkmist submit` — the
+contracts are permissionless; relays are a convenience, never a requirement.
+
+---
+
+## API
+
+| Endpoint | Description |
+|---|---|
+| `GET /` | Human landing page (HTML) or JSON index |
+| `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
+| `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash |
+| `GET /api/donate` | Donation address + how-to + live balance |
+| `GET /api/donors?limit=50&offset=0` | Donation ledger (tx hash, donor, amount, confirmations) |
+| `GET /health` | Liveness |
+
+### Claim (free) — curl
+
+```shell
+# generate a proof locally with the open-source CLI first:
+#   zkmist fetch && zkmist check 0xYourL1Address && zkmist prove
+curl -sS -X POST https://YOUR_RELAY_HOST/api/claim \
+  -H 'Content-Type: application/json' \
+  --data-binary @"$HOME/.zkmist/proofs"/zkmist_proof_*.json
+
+# → {"id":"…","state":"queued","statusUrl":"/api/claim/…"}
+curl -sS https://YOUR_RELAY_HOST/api/claim/<id>     # poll until state == mined
+```
+
+Responses: `202` queued · `200` duplicate/idempotent replay · `400` validation · `409` already
+claimed / window closed · `422` proof rejected by on-chain simulation · `429` rate-limited or queue
+full · `503` relay out of gas (donate!).
+
+### Donate (permissionless)
+
+Send **native ETH on Base** to the relay wallet address (see `GET /api/donate`). That wallet *is*
+the gas payer, so donations directly fund free claims. Plain ETH transfers only:
+
+- ✅ any wallet, any contract, any amount ≥ 1 wei — recorded in `/api/donors`
+- ⚠️ **ERC-20s cannot pay gas** — tokens sent to the relay wallet are *not* usable and *not* auto-tracked
+- ⚠️ donations are irreversible plain transfers; there is no refund logic and no reward
+
+Donation tracking scans each new Base block (~2s) for transfers to the relay address and confirms
+them after `DONATION_CONFIRMATIONS` blocks.
+
+---
+
+## Running your own relay
+
+```shell
+npm install
+npm test                      # 15 unit tests (validation + calldata encoding)
+
+# keyless smoke test against live mainnet (validates + simulates, never broadcasts):
+npm run start:dry-run
+
+# production:
+cast wallet new               # generate a FRESH wallet — this is your relay + donation address
+cp .env.example .env          # set RELAY_PRIVATE_KEY, tune limits
+npm start                     # binds 127.0.0.1:8080 by default — put a reverse proxy + TLS in front
+```
+
+### Configuration (env / `.env`)
+
+| Var | Default | Meaning |
+|---|---|---|
+| `RELAY_PRIVATE_KEY` | — | Relay gas wallet key (= donation address). Required unless `DRY_RUN=1` |
+| `BASE_RPC_URL` | `https://mainnet.base.org` | Base RPC. Prefer your own/private node |
+| `HOST` / `PORT` | `127.0.0.1` / `8080` | HTTP bind |
+| `MIN_RELAY_BALANCE_ETH` | `0.02` | Below this, new claims are refused with a donate hint |
+| `MAX_QUEUE` | `64` | Max queued submissions before `429` |
+| `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window) |
+| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy (honors `X-Forwarded-For` for rate limiting) |
+| `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
+| `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history |
+| `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
+| `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed |
+| `LOG_LEVEL` | `info` | `debug`…`error` |
+
+### Operations runbook
+
+- **Fund it**: send Base ETH to the relay address. At ~0.05 gwei a claim costs
+  ≈ 0.00002 ETH; 0.02 ETH ≈ *hundreds* of claims. `GET /api/status → relay.balanceEth` /
+  `needsDonations` is your gauge.
+- **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` states need
+  the nullifier checked on-chain; `failed` with "out of gas" means: ask for donations.
+- **Interrupted txs**: on restart, the relay re-queues unfinished work and waits for receipts of
+  already-broadcast txs (60s), then marks them `unknown` — never double-sends a nullifier.
+- **Sweep / rotate key**: the wallet is a plain EOA — `cast send` from it to move ETH (stop the
+  relay first so nothing is mid-flight). ERC-20s mistakenly sent there must be swept manually
+  (`cast send <token> "transfer(address,uint256)" …`).
+- **Deploy hardening**: run behind nginx/Caddy with TLS; set `TRUST_PROXY=1`; point
+  `BASE_RPC_URL` at a node you control; put the key in a secrets manager, not a plaintext `.env`,
+  if your threat model requires it.
+
+### Single-operator honesty note
+
+This relay is *non-custodial by construction* (it cannot redirect proofs) but a malicious operator
+could simply **refuse service** or delay submissions. Mitigations: the code is small and readable,
+and the airdrop is permissionless — anyone can run their own relay from this repo, or submit
+directly with `zkmist submit`. No trust required.
+
+---
+
+## Development
+
+```
+src/
+  constants.js   pinned mainnet facts + ABIs (selector cross-checked vs `cast sig`)
+  config.js      env loading/validation
+  proof.js       proof-file validation — mirrors the zkmist CLI's checks exactly
+  relayer.js     simulation + sequential nonce-safe queue + fee escalation + recovery
+  donations.js   block-scanning donation ledger
+  store.js       atomic JSON persistence
+  server.js      HTTP API + HTML landing + rate limiting
+test/            15 unit tests
+```
+
+```shell
+npm test                # unit
+npm run start:dry-run   # live-RPC smoke test (no key, no broadcasts)
+```
+
+Verified live against Base mainnet: boot pinning (chain ID + Merkle root), `/api/status` reading
+real claim state, forged proofs rejected via free simulation (`422 invalid proof`), rate limiting,
+donation endpoints.
+
+## License
+
+MIT. Links to the upstream ZKMist project: [README](https://github.com/ph4n70mr1ddl3r/zkmist) ·
+[Claiming guide](https://github.com/ph4n70mr1ddl3r/zkmist/blob/main/CLAIMING_GUIDE.md) ·
+[BitcoinTalk [ANN]](https://bitcointalk.org/index.php?topic=5602128)

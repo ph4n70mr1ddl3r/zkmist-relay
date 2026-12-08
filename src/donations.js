@@ -1,0 +1,139 @@
+// Donation ledger — anyone can fund the relay's gas wallet by sending
+// native ETH on Base directly to the relay address (permissionless).
+// We track incoming transfers by scanning new blocks for txs with
+// to == relayAddress && value > 0.
+//
+// Notes / limitations (documented in README):
+// - Only plain ETH transfers are counted. ERC-20s sent to the wallet cannot
+//   pay gas and are NOT tracked here (operator must sweep them manually).
+// - Internal transfers (e.g. from smart contracts pushing ETH) are not
+//   visible in block tx lists; such donations are reflected in the balance
+//   but not attributed in this ledger.
+
+export class DonationTracker {
+  /**
+   * @param {object} opts
+   * @param {import('viem').PublicClient} opts.publicClient
+   * @param {string|null} opts.relayAddress checksummed address (null in dry-run)
+   * @param {import('./store.js').JsonStore} opts.store  { donations: [] }
+   * @param {number} opts.confirmations blocks before a donation is confirmed
+   * @param {bigint|null} opts.scanFrom backfill from this block (null = live only)
+   */
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, log: logFn }) {
+    this.publicClient = publicClient;
+    this.relayAddress = relayAddress;
+    this.store = store;
+    this.confirmations = confirmations;
+    this.scanFrom = scanFrom;
+    this.log = logFn;
+    this.timer = null;
+    this.scanning = false;
+    // Highest block fully processed for incoming-transfer detection.
+    this.lastScanned = null;
+    if (!Array.isArray(this.store.data.donations)) this.store.data.donations = [];
+  }
+
+  start(intervalMs = 2500) {
+    if (!this.relayAddress) return; // dry-run
+    const tick = async () => {
+      try {
+        await this.pollOnce();
+      } catch (e) {
+        this.log('warn', 'donation scan failed', { error: e.shortMessage ?? e.message });
+      } finally {
+        this.timer = setTimeout(tick, intervalMs);
+        this.timer.unref?.();
+      }
+    };
+    this.timer = setTimeout(tick, intervalMs);
+    this.timer.unref?.();
+    this.log('info', 'donation tracker started', {
+      relayAddress: this.relayAddress,
+      confirmations: this.confirmations,
+      scanFrom: this.scanFrom,
+    });
+  }
+
+  stop() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  async pollOnce() {
+    const head = await this.publicClient.getBlockNumber();
+
+    if (this.lastScanned === null) {
+      this.lastScanned = this.scanFrom !== null && this.scanFrom <= head ? this.scanFrom : head;
+    }
+
+    // 1) confirm previously-seen donations
+    let changed = false;
+    for (const d of this.store.data.donations) {
+      if (!d.confirmed && head >= d.blockNumber + this.confirmations) {
+        d.confirmed = true;
+        changed = true;
+      }
+    }
+
+    // 2) scan new blocks (cap per tick to avoid hammering the RPC)
+    const MAX_BLOCKS_PER_TICK = 24;
+    let from = this.lastScanned + 1n;
+    let scannedUpTo = this.lastScanned;
+    let n = 0;
+    while (from <= head && n < MAX_BLOCKS_PER_TICK) {
+      const blockNumber = from;
+      const block = await this.publicClient.getBlock({ blockNumber, includeTransactions: true });
+      for (const tx of block.transactions) {
+        if (
+          tx.to &&
+          tx.to.toLowerCase() === this.relayAddress.toLowerCase() &&
+          tx.from.toLowerCase() !== this.relayAddress.toLowerCase() &&
+          tx.value > 0n
+        ) {
+          this.store.data.donations.push({
+            txHash: tx.hash,
+            from: tx.from,
+            valueWei: tx.value.toString(),
+            blockNumber: Number(blockNumber),
+            confirmed: false,
+            seenAt: new Date().toISOString(),
+          });
+          this.log('info', 'donation received', {
+            from: tx.from,
+            valueEth: Number(tx.value) / 1e18,
+            txHash: tx.hash,
+            blockNumber: Number(blockNumber),
+          });
+          changed = true;
+        }
+      }
+      scannedUpTo = blockNumber;
+      from += 1n;
+      n += 1;
+    }
+    if (scannedUpTo !== this.lastScanned) {
+      this.lastScanned = scannedUpTo;
+      changed = true;
+    }
+
+    if (changed) this.store.scheduleSave();
+  }
+
+  /** Newest-first, paginated. */
+  list(limit = 25, offset = 0) {
+    const all = this.store.data.donations;
+    const end = Math.max(0, all.length - offset);
+    const start = Math.max(0, end - limit);
+    return all.slice(start, end).reverse();
+  }
+
+  totals() {
+    let totalWei = 0n;
+    let count = 0;
+    for (const d of this.store.data.donations) {
+      totalWei += BigInt(d.valueWei);
+      count += 1;
+    }
+    return { totalWei, count };
+  }
+}
