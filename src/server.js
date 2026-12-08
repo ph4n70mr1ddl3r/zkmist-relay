@@ -12,7 +12,7 @@ import http from 'node:http';
 import { createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
 import { base } from 'viem/chains';
 import { loadEnvFile, loadConfig } from './config.js';
-import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff } from './util.js';
+import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff, isProxyPeer } from './util.js';
 import { JsonStore } from './store.js';
 import { DonationTracker } from './donations.js';
 import { Relayer } from './relayer.js';
@@ -167,13 +167,16 @@ setInterval(() => {
 }, 10 * 60_000).unref?.();
 
 function requestIp(req) {
-  if (config.trustProxy) {
-    // LAST hop only — leftmost XFF entries are client-controlled and would
-    // let an attacker rotate rate-limit keys at will (see clientIpFromXff).
+  const peer = req.socket.remoteAddress ?? 'unknown';
+  if (config.trustProxy && isProxyPeer(peer)) {
+    // XFF is honored ONLY when the request arrives from a loopback/private
+    // peer (i.e. the actual reverse proxy) — a client with direct access
+    // cannot forge its own XFF header to rotate rate-limit keys. LAST hop
+    // only — leftmost XFF entries are client-controlled (see clientIpFromXff).
     const xffIp = clientIpFromXff(req.headers['x-forwarded-for']);
     if (xffIp) return xffIp;
   }
-  return req.socket.remoteAddress ?? 'unknown';
+  return peer;
 }
 
 function readViewContract(functionName, args = undefined) {
@@ -335,10 +338,18 @@ async function handleClaimPost(req, res) {
       return;
     }
     // failed/unknown → only allow a fresh attempt if the nullifier is unspent.
-    let claimedOnChain = false;
+    let claimedOnChain;
     try {
       claimedOnChain = await readViewContract('isClaimed', [claim.nullifier]);
-    } catch { /* RPC hiccup → conservative: refuse resubmit */ }
+    } catch {
+      // Conservative: without a definitive on-chain answer we must NOT release
+      // this nullifier for resubmission — its earlier tx may still be in
+      // flight, and a double broadcast burns relay gas on an on-chain revert.
+      throw httpError(
+        503,
+        'RPC temporarily unavailable — cannot verify nullifier state for resubmission; try again shortly'
+      );
+    }
     if (claimedOnChain) {
       send(res, 200, {
         duplicate: true,
@@ -545,8 +556,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (path === '/api/donors') {
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50), 1), 200);
-        const offset = Math.max(Number(url.searchParams.get('offset') ?? 0), 0);
+        const limitRaw = Number(url.searchParams.get('limit') ?? 50);
+        const offsetRaw = Number(url.searchParams.get('offset') ?? 0);
+        const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? Math.trunc(limitRaw) : 50, 1), 200);
+        const offset = Math.max(Number.isFinite(offsetRaw) ? Math.trunc(offsetRaw) : 0, 0);
         const donations = tracker.totals();
         send(res, 200, {
           total: donations.count,
@@ -579,6 +592,7 @@ const server = http.createServer(async (req, res) => {
           gasUsed: rec.gasUsed,
           gasPaidBy: 'relay (free for claimant)',
           attempts: rec.attempts,
+          needsDonations: rec.needsDonations === true,
           createdAt: rec.createdAt,
           minedAt: rec.minedAt,
           error: rec.error,
@@ -621,6 +635,7 @@ server.headersTimeout = 15_000;
 async function main() {
   await bootChecks();
   relayer.start();
+  await relayer.refreshBalance(); // populate the cache BEFORE accepting traffic (avoids spurious boot-time 503s)
   tracker.start();
   await new Promise((resolve) => server.listen(config.port, config.host, resolve));
   log('info', `relay listening`, { url: `http://${config.host}:${config.port}` });

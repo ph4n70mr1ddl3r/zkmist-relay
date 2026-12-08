@@ -8,7 +8,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Relayer } from '../src/relayer.js';
+import { JsonStore } from '../src/store.js';
 
 const CLAIM = {
   proofHex: '0xab',
@@ -31,8 +35,9 @@ function fakeStore() {
  * @param {boolean} opts.sendFailsAfterFirst  sendTransaction rejects on attempts ≥ 2
  * @param {'timeout'|'hang'|'receipt'} opts.receiptMode  waitForTransactionReceipt behavior
  * @param {number} opts.claimedAfter  isClaimed returns true from the Nth call on
+ * @param {'success'|'reverted'} opts.receiptStatus  receipt status returned by 'receipt' mode
  */
-function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', claimedAfter = Infinity }) {
+function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', claimedAfter = Infinity, receiptStatus = 'success' }) {
   const counts = { send: 0, claimed: 0 };
   const walletClient = {
     async sendTransaction() {
@@ -66,7 +71,7 @@ function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', cla
       if (receiptMode === 'timeout') throw new Error('wait for transaction timed out');
       if (receiptMode === 'hang') return new Promise(() => {}); // never settles
       return {
-        status: 'success',
+        status: receiptStatus,
         transactionHash: '0xmined',
         blockNumber: 123n,
         gasUsed: 404_000n,
@@ -151,4 +156,45 @@ test('happy path: claim reaches mined with gas accounting and synchronous persis
   assert.equal(relayer.stats().mined, 1);
   assert.equal(relayer.stats().gasSpentWei, (404_000n * 10n).toString());
   assert.ok(store.modes.filter((m) => m === 'flush').length >= 2, 'flush at broadcast + finalize');
+});
+
+test('on-chain reverted txs burn real gas — failed records count it in gasSpentWei', async () => {
+  const store = fakeStore();
+  const clients = makeClients({ receiptMode: 'receipt', receiptStatus: 'reverted' });
+  const relayer = makeRelayer(clients, store);
+
+  const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => rec.state === 'failed');
+
+  assert.equal(rec.gasUsed, '404000');
+  assert.equal(relayer.stats().gasSpentWei, (404_000n * 10n).toString(), 'burned gas must be accounted');
+  assert.ok(rec.error.includes('claim race'), 'error explains the plausible cause');
+});
+
+test('records survive a REAL JsonStore round-trip (JSON-safe) across a restart', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-relay-test-'));
+  const file = path.join(dir, 'submissions.json');
+  try {
+    const store = new JsonStore(file, { submissions: [] });
+    const clients = makeClients({ receiptMode: 'receipt' });
+    const relayer = makeRelayer(clients, store);
+
+    const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+    await until(() => rec.state === 'mined'); // finalize flushes synchronously
+
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const persisted = raw.submissions.find((r) => r.id === rec.id);
+    assert.equal(persisted.state, 'mined');
+    assert.equal(persisted.txHash, '0xmined');
+    assert.equal(typeof persisted.nonce, 'string', 'nonce must be JSON-safe (bigint would break persistence)');
+
+    // "Restart": reload from disk; ledger + dedup map + gas accounting must survive.
+    const store2 = new JsonStore(file, { submissions: [] });
+    const relayer2 = makeRelayer(clients, store2);
+    assert.equal(relayer2.findByNullifier(CLAIM.nullifier).id, rec.id);
+    assert.equal(relayer2.stats().gasSpentWei, (404_000n * 10n).toString());
+    assert.equal(relayer2.stats().mined, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clientIpFromXff } from '../src/util.js';
+import { clientIpFromXff, isProxyPeer } from '../src/util.js';
 
 test('single-hop XFF (overwrite-style proxy) is used as-is', () => {
   assert.equal(clientIpFromXff('203.0.113.7'), '203.0.113.7');
@@ -24,4 +24,28 @@ test('garbage or empty XFF yields null so the caller falls back to the socket ad
   assert.equal(clientIpFromXff('  ,  '), null);
   assert.equal(clientIpFromXff(','), null);
   assert.equal(clientIpFromXff(42), null);
+});
+
+test('isProxyPeer: loopback, RFC1918, IPv6 ULA/link-local and mapped forms count as proxy peers', () => {
+  for (const addr of [
+    '127.0.0.1',
+    '::1',
+    '::ffff:127.0.0.1',
+    '10.0.0.5',
+    '192.168.1.10',
+    '172.16.0.1',
+    '172.31.255.255',
+    'fd00::1',
+    'fc00::1',
+    'fe80::1',
+    '::ffff:10.1.2.3',
+  ]) {
+    assert.equal(isProxyPeer(addr), true, addr);
+  }
+});
+
+test('isProxyPeer: public and garbage addresses are never trusted as proxy peers', () => {
+  for (const addr of ['8.8.8.8', '172.32.0.1', '172.15.0.1', '::ffff:8.8.8.8', '2001:db8::1', '', null, undefined, 42]) {
+    assert.equal(isProxyPeer(addr), false, String(addr));
+  }
 });

@@ -3,6 +3,10 @@
 // We track incoming transfers by scanning new blocks for txs with
 // to == relayAddress && value > 0.
 //
+// Restart safety: the scan watermark (lastScanned) is persisted and entries
+// are deduped by tx hash, so restarts and DONATION_SCAN_FROM backfills never
+// double-count a donation.
+//
 // Notes / limitations (documented in README):
 // - Only plain ETH transfers are counted. ERC-20s sent to the wallet cannot
 //   pay gas and are NOT tracked here (operator must sweep them manually).
@@ -27,10 +31,17 @@ export class DonationTracker {
     this.scanFrom = scanFrom;
     this.log = logFn;
     this.timer = null;
-    this.scanning = false;
-    // Highest block fully processed for incoming-transfer detection.
-    this.lastScanned = null;
+    // Highest block fully processed for incoming-transfer detection. Restored
+    // from the store so restarts resume where the previous run left off
+    // instead of rescanning (and re-attributing) the same blocks.
+    this.lastScanned =
+      typeof this.store.data.lastScanned === 'number' && Number.isSafeInteger(this.store.data.lastScanned)
+        ? BigInt(this.store.data.lastScanned)
+        : null;
     if (!Array.isArray(this.store.data.donations)) this.store.data.donations = [];
+    // Dedup guard: a tx is recorded at most once, even if a restart with a
+    // legacy ledger (no watermark) or a DONATION_SCAN_FROM backfill rescans it.
+    this.seenTxHashes = new Set(this.store.data.donations.map((d) => d?.txHash).filter(Boolean));
   }
 
   start(intervalMs = 2500) {
@@ -90,6 +101,8 @@ export class DonationTracker {
           tx.from.toLowerCase() !== this.relayAddress.toLowerCase() &&
           tx.value > 0n
         ) {
+          if (this.seenTxHashes.has(tx.hash)) continue; // already recorded by a previous run/rescan
+          this.seenTxHashes.add(tx.hash);
           this.store.data.donations.push({
             txHash: tx.hash,
             from: tx.from,
@@ -113,6 +126,7 @@ export class DonationTracker {
     }
     if (scannedUpTo !== this.lastScanned) {
       this.lastScanned = scannedUpTo;
+      this.store.data.lastScanned = Number(scannedUpTo); // persisted resume point
       changed = true;
     }
 

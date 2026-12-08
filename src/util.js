@@ -51,6 +51,33 @@ export function clientIpFromXff(xff) {
   return last || null;
 }
 
+/**
+ * True if the direct socket peer looks like a local/reverse-proxy address
+ * (loopback, RFC1918 private, IPv6 ULA/link-local, or IPv6-mapped forms of
+ * those). Used to gate X-Forwarded-For trust: XFF is honored only when the
+ * request actually arrives FROM the proxy, so a client with direct access
+ * cannot forge its own XFF header to rotate rate-limit keys.
+ */
+export function isProxyPeer(remoteAddress) {
+  if (typeof remoteAddress !== 'string' || remoteAddress.length === 0) return false;
+  let host = remoteAddress.trim().toLowerCase();
+  if (host.startsWith('::ffff:')) host = host.slice('::ffff:'.length); // IPv6-mapped IPv4
+  if (host === '::1') return true; // IPv6 loopback
+  if (/^127\.\d+\.\d+\.\d+$/.test(host)) return true; // IPv4 loopback
+  if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true; // RFC1918 10/8
+  if (/^192\.168\.\d+\.\d+$/.test(host)) return true; // RFC1918 192.168/16
+  {
+    const m = host.match(/^172\.(\d+)\.\d+\.\d+$/);
+    if (m) {
+      const second = Number(m[1]);
+      if (second >= 16 && second <= 31) return true; // RFC1918 172.16/12
+    }
+  }
+  if (host.startsWith('fc') || host.startsWith('fd')) return true; // IPv6 ULA fc00::/7
+  if (/^fe[89ab]/.test(host)) return true; // IPv6 link-local fe80::/10
+  return false;
+}
+
 export function httpError(status, message, extra = undefined) {
   const err = new Error(message);
   err.status = status;

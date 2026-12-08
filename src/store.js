@@ -17,16 +17,16 @@ export class JsonStore {
   constructor(filePath, initial) {
     this.path = path.resolve(filePath);
     this.data = structuredClone(initial);
-    this.#load();
+    this.#load(initial);
   }
 
-  #load() {
+  #load(defaults) {
     try {
       const raw = fs.readFileSync(this.path, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         // Merge over defaults so new fields survive upgrades.
-        this.data = { ...structuredClone(initial), ...parsed };
+        this.data = { ...structuredClone(defaults), ...parsed };
       }
     } catch (e) {
       if (e.code !== 'ENOENT') {

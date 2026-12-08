@@ -79,8 +79,9 @@ export class Relayer {
       if (!rec || typeof rec.id !== 'string' || typeof rec.nullifier !== 'string') continue;
       this.records.set(rec.id, rec);
       if (!this.byNullifier.has(rec.nullifier)) this.byNullifier.set(rec.nullifier, rec.id);
-      if (rec.state === 'mined') {
-        this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);
+      if (rec.gasUsed != null && rec.effectiveGasPriceWei != null) {
+        // Mined and on-chain-reverted txs both burn real gas — count both.
+        this.gasSpentWei += BigInt(rec.gasUsed) * BigInt(rec.effectiveGasPriceWei);
       }
     }
     log('info', 'relayer state loaded', { records: this.records.size });
@@ -102,8 +103,9 @@ export class Relayer {
       }
     }
     this.#kick();
-    void this.#refreshBalance();
-    setInterval(() => void this.#refreshBalance(), 15_000).unref?.();
+    // The INITIAL balance refresh is awaited by server.js before it starts
+    // listening, so the circuit breaker never sees a spurious zero balance.
+    setInterval(() => void this.refreshBalance(), 15_000).unref?.();
     log('info', 'relayer started', { requeued: this.queue.length });
   }
 
@@ -125,7 +127,7 @@ export class Relayer {
     this.#kick();
   };
 
-  async #refreshBalance() {
+  async refreshBalance() {
     if (!this.account) return;
     try {
       this.cachedBalanceWei = await this.publicClient.getBalance({ address: this.account.address });
@@ -394,7 +396,10 @@ export class Relayer {
 
       rec.state = 'pending';
       rec.txHash = hash;
-      rec.nonce = nonce;
+      // MUST be a string: a bigint here would make every subsequent
+      // JSON.stringify of the store throw, silently disabling persistence
+      // (including the crash-safety flush of this very txHash).
+      rec.nonce = nonce.toString();
       rec.attempts = attempt + 1;
       this.#save(true); // txHash MUST be on disk before waiting for the receipt
       log('info', 'claim tx broadcast', {
@@ -469,11 +474,12 @@ export class Relayer {
     rec.gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : null;
     rec.effectiveGasPriceWei = receipt.effectiveGasPrice ? receipt.effectiveGasPrice.toString() : null;
     rec.txHash = receipt.transactionHash;
+    // Mined and reverted receipts both burn real gas — account for both.
+    this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);
     if (receipt.status === 'success') {
       rec.state = 'mined';
       rec.minedAt = new Date().toISOString();
       rec.error = null;
-      this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);
       log('info', 'claim mined ✅ 10,000 ZKM minted', {
         id: rec.id,
         txHash: rec.txHash,
@@ -483,8 +489,9 @@ export class Relayer {
       });
     } else {
       rec.state = 'failed';
-      rec.error = 'transaction reverted on-chain (should be impossible — simulation passed; please report)';
-      log('error', 'claim tx reverted on-chain', { id: rec.id, txHash: rec.txHash });
+      rec.error =
+        'transaction reverted on-chain — most likely a claim race (nullifier claimed via another route) or the window/cap changed between simulation and mining; gas was burned';
+      log('error', 'claim tx reverted on-chain (gas burned)', { id: rec.id, txHash: rec.txHash });
     }
     this.#save(true); // terminal state — persist synchronously
     this.#prune();
@@ -494,7 +501,7 @@ export class Relayer {
     if (this.records.size <= MAX_PERSISTED_RECORDS) return;
     for (const [id, rec] of this.records) {
       if (this.records.size <= MAX_PERSISTED_RECORDS) break;
-      if (TERMINAL_STATES.has(rec.state) && rec.state !== 'pending') {
+      if (TERMINAL_STATES.has(rec.state)) {
         if (this.byNullifier.get(rec.nullifier) === id) this.byNullifier.delete(rec.nullifier);
         this.records.delete(id);
       }

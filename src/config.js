@@ -1,5 +1,6 @@
 // Configuration from environment (optionally a local .env file, loaded natively).
 
+import { parseEther } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { log, oneLine } from './util.js';
 
@@ -22,14 +23,20 @@ function intEnv(env, name, def, { min = 1, max = Number.MAX_SAFE_INTEGER } = {})
   return n;
 }
 
-function numEnv(env, name, def, { min = 0, max = Number.MAX_VALUE } = {}) {
+/** ETH-denominated env var → exact wei bigint (avoids float rounding). */
+function ethEnv(env, name, def, { min = 0n } = {}) {
   const raw = env[name];
-  if (raw === undefined || raw === '') return def;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < min || n > max) {
-    throw new Error(`Invalid ${name}=${raw} (expected number in [${min}, ${max}])`);
+  const v = raw === undefined || raw === '' ? def : raw;
+  let wei;
+  try {
+    wei = parseEther(String(v));
+  } catch {
+    throw new Error(`Invalid ${name}=${v} (expected an ETH amount, e.g. ${def})`);
   }
-  return n;
+  if (wei < min) {
+    throw new Error(`Invalid ${name}=${v} (must be >= ${min} wei)`);
+  }
+  return wei;
 }
 
 export function loadConfig(env = process.env) {
@@ -52,6 +59,18 @@ export function loadConfig(env = process.env) {
     );
   }
 
+  let donationScanFrom = null;
+  if (env.DONATION_SCAN_FROM) {
+    try {
+      donationScanFrom = BigInt(String(env.DONATION_SCAN_FROM).trim());
+    } catch {
+      throw new Error(`Invalid DONATION_SCAN_FROM=${env.DONATION_SCAN_FROM} (expected an integer block number)`);
+    }
+    if (donationScanFrom < 0n) {
+      throw new Error(`Invalid DONATION_SCAN_FROM=${env.DONATION_SCAN_FROM} (must be >= 0)`);
+    }
+  }
+
   const config = {
     dryRun,
     account, // viem LocalAccount or null
@@ -59,13 +78,13 @@ export function loadConfig(env = process.env) {
     rpcUrl: env.BASE_RPC_URL || 'https://mainnet.base.org',
     host: env.HOST || '127.0.0.1',
     port: intEnv(env, 'PORT', 8080, { min: 1, max: 65535 }),
-    minRelayBalanceWei: BigInt(Math.round(numEnv(env, 'MIN_RELAY_BALANCE_ETH', 0.02, { min: 0 }) * 1e18)),
+    minRelayBalanceWei: ethEnv(env, 'MIN_RELAY_BALANCE_ETH', '0.02'),
     maxQueue: intEnv(env, 'MAX_QUEUE', 64, { min: 1, max: 10_000 }),
     rateWindowMs: intEnv(env, 'RATE_WINDOW_MIN', 60, { min: 1, max: 60 * 24 * 30 }) * 60_000,
     rateMax: intEnv(env, 'RATE_MAX', 5, { min: 1, max: 10_000 }),
     trustProxy: (env.TRUST_PROXY ?? '0') === '1',
     donationConfirmations: intEnv(env, 'DONATION_CONFIRMATIONS', 8, { min: 1, max: 1000 }),
-    donationScanFrom: env.DONATION_SCAN_FROM ? BigInt(env.DONATION_SCAN_FROM) : null,
+    donationScanFrom,
     dataDir: env.DATA_DIR || './data',
     logLevel: env.LOG_LEVEL || 'info',
   };

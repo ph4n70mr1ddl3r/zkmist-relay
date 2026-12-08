@@ -96,8 +96,9 @@ curl -sS https://YOUR_RELAY_HOST/api/claim/<id>     # poll until state == mined
 ```
 
 Responses: `202` queued · `200` duplicate/idempotent replay · `400` validation · `409` already
-claimed / window closed · `422` proof rejected by on-chain simulation · `429` rate-limited or queue
-full · `503` relay out of gas (donate!).
+claimed / window closed · `422` proof rejected by on-chain simulation ·
+`429` rate-limited or queue full · `503` relay out of gas (donate!) or RPC unavailable while
+checking a resubmission.
 
 ### Donate (permissionless)
 
