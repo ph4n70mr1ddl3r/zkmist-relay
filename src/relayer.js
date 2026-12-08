@@ -209,8 +209,27 @@ export class Relayer {
   /**
    * Enqueue a validated claim for free submission. Dedup must be handled by
    * the caller. Returns the record.
+   *
+   * Throws (err.code === 'DUPLICATE_IN_FLIGHT') if a live (queued/pending)
+   * record for this nullifier already exists. This is the last-line guard
+   * against the concurrent-POST race: two requests with the same proof can
+   * both pass the caller's findByNullifier check before either enqueues
+   * (awaits separate the check from the enqueue). Without this guard both
+   * records would be broadcast and the loser would revert on-chain,
+   * burning relay gas. enqueue() is synchronous, so this check is atomic.
    */
   enqueue(claim, calldata, sim) {
+    const inFlightId = this.byNullifier.get(claim.nullifier);
+    if (inFlightId) {
+      const inFlight = this.records.get(inFlightId);
+      if (inFlight && (inFlight.state === 'queued' || inFlight.state === 'pending')) {
+        const err = new Error('nullifier already queued/pending');
+        err.code = 'DUPLICATE_IN_FLIGHT';
+        err.existingId = inFlight.id;
+        err.existingState = inFlight.state;
+        throw err;
+      }
+    }
     const rec = {
       id: randomUUID(),
       createdAt: new Date().toISOString(),
@@ -261,6 +280,20 @@ export class Relayer {
       if (rec && TERMINAL_STATES.has(rec.state) && rec.state !== 'mined') {
         this.byNullifier.delete(nullifier);
       }
+    }
+  }
+
+  /**
+   * Point a dead (failed/unknown) record at its replacement so claimants
+   * polling the ORIGINAL statusUrl learn the claim moved to a new submission
+   * instead of staring at a stale failure forever.
+   */
+  markSuperseded(oldId, newId) {
+    if (oldId === newId) return;
+    const old = this.records.get(oldId);
+    if (old) {
+      old.supersededBy = newId;
+      this.#save();
     }
   }
 

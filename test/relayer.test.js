@@ -198,3 +198,45 @@ test('records survive a REAL JsonStore round-trip (JSON-safe) across a restart',
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('race guard: a live (queued/pending) record blocks a second enqueue of the same nullifier', async () => {
+  const store = fakeStore();
+  const clients = makeClients({ receiptMode: 'hang' }); // keeps the record in-flight
+  const relayer = makeRelayer(clients, store);
+
+  const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  assert.throws(
+    () => relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n }),
+    (e) => e.code === 'DUPLICATE_IN_FLIGHT' && e.existingId === rec.id,
+    'concurrent duplicate enqueue must be rejected while the first is queued/pending'
+  );
+
+  // Terminal state + released nullifier → resubmission is allowed again.
+  const relayer2 = makeRelayer(makeClients({ receiptMode: 'receipt' }), fakeStore());
+  const r1 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => r1.state === 'mined');
+  relayer2.releaseNullifier(CLAIM.nullifier);
+  const r2 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n }); // must not throw
+  assert.notEqual(r1.id, r2.id, 'resubmission after release creates a fresh record');
+});
+
+test('markSuperseded points the old record at its replacement and persists the link', async () => {
+  const store = fakeStore();
+  const relayer = makeRelayer(makeClients({ receiptMode: 'receipt' }), store);
+
+  const r1 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => r1.state === 'mined');
+  relayer.releaseNullifier(CLAIM.nullifier);
+  const r2 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => r2.state === 'mined');
+
+  relayer.markSuperseded(r1.id, r2.id);
+  assert.equal(relayer.getRecord(r1.id).supersededBy, r2.id);
+  assert.equal(
+    store.data.submissions.find((r) => r.id === r1.id).supersededBy,
+    r2.id,
+    'link must be persisted so it survives a restart'
+  );
+  relayer.markSuperseded(r2.id, r2.id); // no-op self-link
+  assert.equal(relayer.getRecord(r2.id).supersededBy, undefined);
+});

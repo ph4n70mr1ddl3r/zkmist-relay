@@ -228,6 +228,23 @@ async function currentFeesPublic() {
   return feesCache.data;
 }
 
+// RPC liveness probe, TTL-cached (~4s): /api/status is publicly pollable, so
+// an uncached getBlockNumber per request would let anyone amplify RPC load on
+// the very transport the relayer needs for simulations and broadcasts.
+let rpcHealthCache = { at: 0, healthy: true };
+async function checkRpcHealth() {
+  const now = Date.now();
+  if (now - rpcHealthCache.at < 4000) return rpcHealthCache.healthy;
+  let healthy = true;
+  try {
+    await publicClient.getBlockNumber();
+  } catch {
+    healthy = false;
+  }
+  rpcHealthCache = { at: now, healthy };
+  return healthy;
+}
+
 // ── routes ─────────────────────────────────────────────────────────────────
 
 async function handleStatus() {
@@ -235,12 +252,7 @@ async function handleStatus() {
   const fees = await currentFeesPublic();
   const donations = tracker.totals();
   const balance = relayer.getBalanceWei();
-  let rpcHealthy = true;
-  try {
-    await publicClient.getBlockNumber();
-  } catch {
-    rpcHealthy = false;
-  }
+  const rpcHealthy = await checkRpcHealth();
   const estGas = 404_000n; // documented full-claim tx gas
   return {
     name: 'zkmist-relay',
@@ -398,7 +410,30 @@ async function handleClaimPost(req, res) {
     return;
   }
 
-  const rec = relayer.enqueue(claim, sim.calldata, sim);
+  let rec;
+  try {
+    rec = relayer.enqueue(claim, sim.calldata, sim);
+  } catch (e) {
+    if (e?.code === 'DUPLICATE_IN_FLIGHT') {
+      // Lost the concurrent-submission race: an identical proof is already
+      // queued/pending — treat exactly like an idempotent replay.
+      const existing = relayer.getRecord(e.existingId);
+      send(res, 200, {
+        duplicate: true,
+        id: e.existingId,
+        state: existing?.state ?? e.existingState,
+        queueDepth: relayer.stats().queueDepth,
+        txHash: existing?.txHash ?? null,
+        message: 'this nullifier is already in the relay queue (concurrent submission detected)',
+      });
+      return;
+    }
+    throw e;
+  }
+  // Resubmission of a failed/unknown proof: link the old record to its
+  // replacement so the original statusUrl shows where the claim moved.
+  if (existing) relayer.markSuperseded(existing.id, rec.id);
+
   send(res, 202, {
     id: rec.id,
     state: rec.state,
@@ -438,8 +473,10 @@ this relay pays all gas. Funded entirely by voluntary ETH donations from the com
 <div class="card"><h2>💜 Donate gas (permissionless)</h2>
 <p>Send native ETH on Base directly to the relay wallet — it pays for every claim:</p>
 <p class="addr">${addr}</p>
-<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
-<a href="${BASESCAN_ADDR_URL}${config.relayAddress ?? ''}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>
+${config.dryRun
+  ? `<p class="muted"><strong>DRY_RUN</strong> — this instance has no wallet attached: claims are validated + simulated only, nothing is broadcast, and donations are not accepted here.</p>`
+  : `<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
+<a href="${BASESCAN_ADDR_URL}${config.relayAddress}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>`}
 <p class="muted">Native ETH only — ERC-20s sent here cannot pay gas. Donations are irreversible; send only what you can spare.</p></div>
 
 <div class="card"><h2>🪂 Claim for free</h2>
@@ -469,11 +506,25 @@ if this one is down, anyone can run their own from the same open code, or submit
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  const path = url.pathname.replace(/\/+$/, '') || '/';
+  let url = null;
+  let path = oneLine(req.url) || '/'; // raw fallback for logging when unparsable
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost');
+    path = url.pathname.replace(/\/+$/, '') || '/';
+  } catch {
+    /* malformed request target — handled below as 400, not a 500 */
+  }
   let status = 500;
 
   try {
+    if (!url) {
+      // Malformed request target (e.g. `GET http:// HTTP/1.1`). Note:
+      // asterisk-form (`OPTIONS *`) parses fine as a URL and 404s below.
+      send(res, 400, { error: 'invalid request target' });
+      status = 400;
+      return;
+    }
+
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
@@ -596,6 +647,13 @@ const server = http.createServer(async (req, res) => {
           createdAt: rec.createdAt,
           minedAt: rec.minedAt,
           error: rec.error,
+          ...(rec.supersededBy
+            ? {
+                supersededBy: rec.supersededBy,
+                statusUrl: '/api/claim/' + rec.supersededBy,
+                note: 'this attempt failed and was resubmitted — poll statusUrl for the live status',
+              }
+            : {}),
         });
         status = 200;
         return;

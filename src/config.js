@@ -4,8 +4,16 @@ import { parseEther } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { log, oneLine } from './util.js';
 
-/** Load .env if present (Node >= 20.6 native). */
+/**
+ * Load .env if present (native since Node 20.12/21.7 — real env vars win).
+ * Older 20.x builds lack process.loadEnvFile; warn instead of silently
+ * ignoring the file (a silently-unread .env looks like broken config).
+ */
 export function loadEnvFile() {
+  if (typeof process.loadEnvFile !== 'function') {
+    log('warn', 'this Node version lacks process.loadEnvFile (< 20.12) — .env files are ignored; export env vars directly or upgrade Node');
+    return;
+  }
   try {
     process.loadEnvFile();
   } catch {

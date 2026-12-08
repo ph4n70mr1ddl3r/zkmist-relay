@@ -59,6 +59,8 @@ Claimant (local)                    This relay                          Base mai
 | Stuck txs | Same-nonce fee escalation (fees raised to 1.3×/1.6×/1.9× of the original, max 3 bumps); escalation stops early if the nullifier turns up claimed on-chain |
 | Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations` |
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
+| Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending) |
+| Status RPC abuse | `/api/status` chain reads are TTL-cached (≈4–6s), so polling cannot amplify RPC load on the relay's transport |
 | Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted |
 
 ### What the relay learns about you (be aware)
@@ -77,7 +79,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `GET /` | Human landing page (HTML) or JSON index |
 | `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
-| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy` |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Donation ledger (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
@@ -118,7 +120,7 @@ them after `DONATION_CONFIRMATIONS` blocks.
 
 ```shell
 npm install
-npm test                      # 15 unit tests (validation + calldata encoding)
+npm test                      # unit tests (validation, queue engine, ledgers, store)
 
 # keyless smoke test against live mainnet (validates + simulates, never broadcasts):
 npm run start:dry-run
@@ -184,7 +186,7 @@ src/
   donations.js   block-scanning donation ledger
   store.js       atomic JSON persistence
   server.js      HTTP API + HTML landing + rate limiting
-test/            15 unit tests
+test/            unit tests
 ```
 
 ```shell

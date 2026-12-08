@@ -4,7 +4,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { log } from './util.js';
+import { log, oneLine } from './util.js';
 
 export class JsonStore {
   #timer = null;
@@ -21,18 +21,51 @@ export class JsonStore {
   }
 
   #load(defaults) {
+    let raw;
     try {
-      const raw = fs.readFileSync(this.path, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        // Merge over defaults so new fields survive upgrades.
-        this.data = { ...structuredClone(defaults), ...parsed };
-      }
+      raw = fs.readFileSync(this.path, 'utf8');
     } catch (e) {
       if (e.code !== 'ENOENT') {
-        log('warn', `store: could not read ${this.path} — starting from defaults`, { error: e.message });
+        log('warn', `store: could not read ${this.path} — starting from defaults`, { error: oneLine(e.message) });
       }
+      return;
     }
+
+    let parsed;
+    let parseError = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      parseError = e;
+    }
+    const isPlainObject =
+      parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+
+    // Corrupt/unusable ledger: move it aside instead of letting the next save
+    // overwrite it. For submissions.json that file IS the crash-recovery trail
+    // (pending txHashes, nullifier dedup, gas accounting) — silently resetting
+    // it would silently re-enable double broadcasts after a restart.
+    if (parseError || !isPlainObject) {
+      const backup = `${this.path}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      const cause = parseError
+        ? oneLine(parseError.message)
+        : `unexpected top-level ${Array.isArray(parsed) ? 'array' : typeof parsed}`;
+      try {
+        fs.renameSync(this.path, backup);
+        log('error', `store: ${this.path} is corrupt — preserved at ${backup}; starting from defaults`, {
+          error: cause,
+        });
+      } catch (e2) {
+        log('error', `store: ${this.path} is corrupt and could not be moved aside — starting from defaults`, {
+          error: cause,
+          renameError: oneLine(e2.message),
+        });
+      }
+      return;
+    }
+
+    // Merge over defaults so new fields survive upgrades.
+    this.data = { ...structuredClone(defaults), ...parsed };
   }
 
   /** Debounced save (coalesces bursts). */
