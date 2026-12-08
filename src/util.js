@@ -1,5 +1,7 @@
 // Small shared utilities: bigint-safe JSON, logging, HTTP helpers.
 
+import { isIP } from 'node:net';
+
 /** Convert bigints (and nested values) to JSON-safe structures. */
 export function jsonSafe(value) {
   if (typeof value === 'bigint') return value.toString();
@@ -41,14 +43,18 @@ export function oneLine(s) {
  * Rate-limit key from an X-Forwarded-For header (TRUST_PROXY=1 mode).
  * The LAST hop is the one appended by the reverse proxy closest to us;
  * leftmost entries are client-controlled and trivially spoofed, so they
- * must never be trusted for rate limiting. Returns null if absent/garbage
- * (caller falls back to the socket address).
+ * must never be trusted for rate limiting. The chosen hop must ALSO parse
+ * as a literal IP address: a misconfigured proxy that forwards the client's
+ * header untouched would otherwise let the client mint unlimited fresh keys
+ * (or inject garbage keys) by rotating the tail. Returns null when absent,
+ * garbage, or not an IP (caller falls back to the socket address).
  */
 export function clientIpFromXff(xff) {
   if (typeof xff !== 'string' || xff.length === 0) return null;
   const hops = xff.split(',');
   const last = hops[hops.length - 1].trim();
-  return last || null;
+  if (!last || isIP(last) === 0) return null;
+  return last;
 }
 
 /**

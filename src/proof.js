@@ -17,6 +17,16 @@ import {
 const strip0x = (s) => (s.startsWith('0x') || s.startsWith('0X') ? s.slice(2) : s);
 const isPureHex = (s) => /^[0-9a-fA-F]*$/.test(s);
 
+/**
+ * Truncate client-supplied values echoed inside error strings — request bodies
+ * can be 64KB and errors are returned to the client AND written to logs, so a
+ * huge field (e.g. a 60KB `contractAddress`) must never be echoed verbatim.
+ */
+const echo = (v, max = 48) => {
+  const s = typeof v === 'string' ? v : String(v);
+  return s.length > max ? `${s.slice(0, max)}… (+${s.length - max} more chars)` : s;
+};
+
 const PLACEHOLDER_ADDRESSES = new Set([
   '0x000000000000000000000000000000000000dead',
   '0x0000000000000000000000000000000000000000',
@@ -43,11 +53,11 @@ export function validateProofFile(body) {
 
   // ── chain + format (mirror CLI) ────────────────────────────────────────
   if (body.chainId !== CHAIN_ID) {
-    errors.push(`proof chain ID (${body.chainId}) doesn't match expected Base ${CHAIN_ID}`);
+    errors.push(`proof chain ID (${echo(body.chainId)}) doesn't match expected Base ${CHAIN_ID}`);
   }
   if (body.proofFormatVersion !== PROOF_FORMAT_VERSION) {
     errors.push(
-      `proof format version ${body.proofFormatVersion} doesn't match expected ${PROOF_FORMAT_VERSION} — regenerate the proof with the current zkmist CLI`
+      `proof format version ${echo(body.proofFormatVersion)} doesn't match expected ${PROOF_FORMAT_VERSION} — regenerate the proof with the current zkmist CLI`
     );
   }
 
@@ -84,7 +94,7 @@ export function validateProofFile(body) {
       errors.push('proof file contains a placeholder contract address — the proof was not generated for the live deployment');
     } else if (addr !== pinned) {
       errors.push(
-        `proof file's contract address (0x${addr}) does not match the pinned ZKMAirdrop (${AIRDROP_ADDRESS}) — proof was generated for a different deployment`
+        `proof file's contract address (0x${echo(addr)}) does not match the pinned ZKMAirdrop (${AIRDROP_ADDRESS}) — proof was generated for a different deployment`
       );
     }
   }
@@ -130,7 +140,7 @@ export function validateProofFile(body) {
       if (typeof amt !== 'string' || !/^\d+$/.test(amt)) {
         errors.push('claimAmount must be a decimal string in wei (e.g. "10000000000000000000000")');
       } else if (BigInt(amt) !== CLAIM_AMOUNT_WEI) {
-        errors.push(`claimAmount ${amt} does not match the fixed on-chain claim amount ${CLAIM_AMOUNT_WEI} (10,000 ZKM)`);
+        errors.push(`claimAmount ${echo(amt)} does not match the fixed on-chain claim amount ${CLAIM_AMOUNT_WEI} (10,000 ZKM)`);
       }
     }
   }

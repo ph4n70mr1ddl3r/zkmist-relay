@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadEnvFile } from '../src/config.js';
+import { loadEnvFile, loadConfig, redactUrl } from '../src/config.js';
 
 /** Capture log() output (warn/info go through console.log) around fn(). */
 function captureConsoleLogs(fn) {
@@ -71,4 +71,20 @@ test('valid .env is loaded (KEY=VALUE applied, no warnings)', () => {
     delete process.env.ZKMIST_CONFIG_TEST_VAR;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('redactUrl: only the origin is logged — path/query/userinfo may embed RPC keys', () => {
+  assert.equal(redactUrl('https://mainnet.base.org'), 'https://mainnet.base.org');
+  assert.equal(redactUrl('https://mainnet.infura.io/v3/SECRET_PROJECT_ID'), 'https://mainnet.infura.io');
+  assert.equal(redactUrl('https://user:pass@rpc.example.com/v1?api_key=secret'), 'https://rpc.example.com');
+  assert.equal(redactUrl('http://127.0.0.1:8545'), 'http://127.0.0.1:8545'); // port kept
+  assert.equal(redactUrl('not a url'), '<unparseable rpc url>');
+});
+
+test('TRUST_PROXY=1 warns at boot that XFF must be set by the proxy (fallback bucket exists)', () => {
+  const lines = captureConsoleLogs(() => loadConfig({ DRY_RUN: '1', TRUST_PROXY: '1' }));
+  assert.ok(
+    lines.some((l) => l.includes('TRUST_PROXY') && l.includes('X-Forwarded-For')),
+    'boot warning must explain the XFF requirement'
+  );
 });

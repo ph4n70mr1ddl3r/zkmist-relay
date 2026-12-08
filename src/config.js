@@ -26,6 +26,19 @@ export function loadEnvFile() {
   }
 }
 
+/**
+ * RPC URLs commonly embed secrets: path API keys (e.g. Infura v3 project IDs),
+ * query-string keys (provider tokens) or userinfo. Only the origin is safe to
+ * log — the full URL is never emitted.
+ */
+export function redactUrl(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '<unparseable rpc url>';
+  }
+}
+
 function intEnv(env, name, def, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
   const raw = env[name];
   if (raw === undefined || raw === '') return def;
@@ -102,9 +115,18 @@ export function loadConfig(env = process.env) {
     logLevel: env.LOG_LEVEL || 'info',
   };
 
+  if (config.trustProxy) {
+    log(
+      'warn',
+      'TRUST_PROXY=1 — rate limiting keys on the LAST X-Forwarded-For hop, which must be a valid IP set by YOUR proxy ' +
+        '(nginx: proxy_set_header X-Forwarded-For $remote_addr;). Requests without a usable IP in that header share ' +
+        'one fallback bucket with a proportionally larger budget.'
+    );
+  }
+
   log('info', 'config loaded', {
     dryRun: config.dryRun,
-    rpcUrl: config.rpcUrl,
+    rpcUrl: redactUrl(config.rpcUrl),
     relayAddress: config.relayAddress,
     listen: `${config.host}:${config.port}`,
     minRelayBalanceEth: Number(config.minRelayBalanceWei) / 1e18,

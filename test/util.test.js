@@ -26,6 +26,18 @@ test('garbage or empty XFF yields null so the caller falls back to the socket ad
   assert.equal(clientIpFromXff(42), null);
 });
 
+test('the LAST XFF hop must parse as a literal IP — garbage/hostnames/ports are rejected', () => {
+  // A proxy forwarding the client header untouched must not let the client
+  // mint fresh rate-limit keys by rotating the tail with non-IP values.
+  assert.equal(clientIpFromXff('203.0.113.7, not-an-ip'), null);
+  assert.equal(clientIpFromXff('203.0.113.7, example.com'), null);
+  assert.equal(clientIpFromXff('203.0.113.7:443'), null); // port suffix is not an IP literal
+  assert.equal(clientIpFromXff('203.0.113.7, '), null); // empty tail after comma
+  // Valid IPv6 / IPv6-mapped tails are accepted.
+  assert.equal(clientIpFromXff('1.2.3.4, 2001:db8::1'), '2001:db8::1');
+  assert.equal(clientIpFromXff('::ffff:203.0.113.9'), '::ffff:203.0.113.9');
+});
+
 test('isProxyPeer: loopback, RFC1918, IPv6 ULA/link-local and mapped forms count as proxy peers', () => {
   for (const addr of [
     '127.0.0.1',

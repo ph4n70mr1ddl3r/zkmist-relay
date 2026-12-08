@@ -141,7 +141,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `MIN_RELAY_BALANCE_ETH` | `0.02` | Below this, new claims are refused with a donate hint |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window) |
-| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended) — leftmost entries are client-controlled and never trusted. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
+| `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |

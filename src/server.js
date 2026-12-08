@@ -149,15 +149,22 @@ function readBody(req) {
 // Per-IP fixed-window rate limiting. IPs exist ONLY for this in-memory
 // throttle — they are never logged, persisted, or attached to submissions.
 const rateBuckets = new Map();
-function rateLimited(ip) {
+// Budget multiplier for the shared fallback bucket: when TRUST_PROXY is on
+// but a request carries no usable X-Forwarded-For (proxy without XFF
+// configured, health probes, internal monitors), all such clients key on ONE
+// bucket — the proxy's socket address. A single abusive client must not be
+// able to exhaust that shared budget for everyone, so it is proportionally
+// larger (still bounded: rateMax * FALLBACK_RATE_MULTIPLIER per window).
+const FALLBACK_RATE_MULTIPLIER = 20;
+function rateLimited(key, budgetMultiplier = 1) {
   const now = Date.now();
-  const b = rateBuckets.get(ip);
+  const b = rateBuckets.get(key);
   if (!b || now - b.start > config.rateWindowMs) {
-    rateBuckets.set(ip, { start: now, count: 1 });
+    rateBuckets.set(key, { start: now, count: 1 });
     return false;
   }
   b.count += 1;
-  return b.count > config.rateMax;
+  return b.count > config.rateMax * budgetMultiplier;
 }
 setInterval(() => {
   const now = Date.now();
@@ -172,11 +179,13 @@ function requestIp(req) {
     // XFF is honored ONLY when the request arrives from a loopback/private
     // peer (i.e. the actual reverse proxy) — a client with direct access
     // cannot forge its own XFF header to rotate rate-limit keys. LAST hop
-    // only — leftmost XFF entries are client-controlled (see clientIpFromXff).
+    // only, and it must parse as a literal IP (see clientIpFromXff) — a
+    // proxy that forwards the client's header untouched cannot be abused to
+    // mint fresh keys or inject garbage keys.
     const xffIp = clientIpFromXff(req.headers['x-forwarded-for']);
-    if (xffIp) return xffIp;
+    if (xffIp) return { key: xffIp, shared: false };
   }
-  return peer;
+  return { key: peer, shared: true };
 }
 
 function readViewContract(functionName, args = undefined) {
@@ -287,8 +296,8 @@ async function handleStatus() {
 }
 
 async function handleClaimPost(req, res) {
-  const ip = requestIp(req);
-  if (rateLimited(ip)) {
+  const { key: ip, shared: sharedBucket } = requestIp(req);
+  if (rateLimited(ip, sharedBucket ? FALLBACK_RATE_MULTIPLIER : 1)) {
     throw httpError(429, 'rate limit exceeded — try again later (also consider running the zkmist CLI yourself and paying your own gas, or use another relay)');
   }
 
@@ -404,6 +413,7 @@ async function handleClaimPost(req, res) {
       gasEstimate: sim.gasEstimate.toString(),
       maxFeePerGasGwei: maxFeeGwei,
       estCostEth,
+      ...(v.warnings.length > 0 ? { warnings: v.warnings } : {}),
       message:
         'relay is in DRY_RUN — the claim would be submitted for free on the live relay; nothing was broadcast',
     });
@@ -443,6 +453,7 @@ async function handleClaimPost(req, res) {
     gasEstimate: sim.gasEstimate.toString(),
     maxFeePerGasGwei: maxFeeGwei,
     estCostEth,
+    ...(v.warnings.length > 0 ? { warnings: v.warnings } : {}),
     message: 'queued — the relay will pay all gas; poll GET /api/claim/' + rec.id + ' for status',
     statusUrl: '/api/claim/' + rec.id,
   });

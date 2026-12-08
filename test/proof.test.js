@@ -132,6 +132,25 @@ test('rejects non-object bodies', () => {
   assert.equal(validateProofFile([VALID]).ok, false);
 });
 
+test('error strings never echo unbounded client input (bodies can be 64KB)', () => {
+  const huge = 'a'.repeat(60_000);
+  const digits = '9'.repeat(60_000);
+  const v = validateProofFile({
+    ...VALID,
+    chainId: huge,
+    proofFormatVersion: huge,
+    contractAddress: huge,
+    claimAmount: digits,
+  });
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.length >= 4);
+  for (const e of v.errors) {
+    // Bounded boilerplate (pinned address + hint text) is ~240 chars; the
+    // invariant is that huge client input is truncated, never echoed verbatim.
+    assert.ok(e.length < 300, `error echo must be truncated, got ${e.length} chars`);
+  }
+});
+
 test('all validation errors are collected at once', () => {
   const v = validateProofFile({ ...VALID, chainId: 1, proofFormatVersion: 1, nullifier: '0x' + '00'.repeat(32) });
   assert.equal(v.ok, false);
