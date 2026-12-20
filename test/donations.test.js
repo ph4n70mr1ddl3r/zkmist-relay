@@ -116,6 +116,27 @@ test('stop() during an in-flight tick does not re-arm the poll timer', async () 
   assert.equal(tracker.timer, null, 'an in-flight tick must NOT re-arm the timer after stop()');
 });
 
+test('tracker does not start in DRY_RUN even when a relay address exists (throwaway wallet)', () => {
+  const store = fakeStore();
+  const chain = {
+    getBlockNumber: () => {
+      throw new Error('tracker must not poll in dry-run');
+    },
+    getBlock: async () => ({ transactions: [] }),
+  };
+  const tracker = new DonationTracker({
+    publicClient: chain,
+    relayAddress: '0x' + '44'.repeat(20), // a key IS configured
+    store,
+    confirmations: 8,
+    scanFrom: null,
+    dryRun: true,
+    log: noopLog,
+  });
+  tracker.start(50);
+  assert.equal(tracker.timer, null, 'dry-run must not arm the donation poll timer');
+});
+
 test('only inbound positive-value transfers to the relay are recorded', async () => {
   const store = fakeStore();
   const txs = [

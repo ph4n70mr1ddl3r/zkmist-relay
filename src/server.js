@@ -66,6 +66,7 @@ const tracker = new DonationTracker({
   store: donationsStore,
   confirmations: config.donationConfirmations,
   scanFrom: config.donationScanFrom,
+  dryRun: config.dryRun,
   log,
 });
 

@@ -27,10 +27,12 @@ export class DonationTracker {
    * @param {import('./store.js').JsonStore} opts.store  { donations: [] }
    * @param {number} opts.confirmations blocks before a donation is confirmed
    * @param {bigint|null} opts.scanFrom backfill from this block (null = live only)
+   * @param {boolean} opts.dryRun true in DRY_RUN: the wallet is a throwaway, donations are "not accepted"
    */
-  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, log: logFn }) {
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, dryRun = false, log: logFn }) {
     this.publicClient = publicClient;
     this.relayAddress = relayAddress;
+    this.dryRun = dryRun;
     this.store = store;
     this.confirmations = confirmations;
     this.scanFrom = scanFrom;
@@ -50,7 +52,10 @@ export class DonationTracker {
   }
 
   start(intervalMs = 2500) {
-    if (!this.relayAddress) return; // dry-run
+    // No wallet (keyless dry-run) or DRY_RUN with a throwaway key: in both
+    // cases the landing page tells donors "donations are not accepted here",
+    // so there is nothing to attribute — never poll or track.
+    if (!this.relayAddress || this.dryRun) return;
     this.#stopped = false;
     const tick = async () => {
       try {

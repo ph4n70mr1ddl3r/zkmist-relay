@@ -3,7 +3,33 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clientIpFromXff, isProxyPeer } from '../src/util.js';
+import { clientIpFromXff, isProxyPeer, oneLine } from '../src/util.js';
+
+test('oneLine strips viem JSON-RPC request bodies (may embed claim calldata)', () => {
+  const msg = [
+    'HTTP request failed.',
+    '',
+    'URL: http://127.0.0.1:1/',
+    'Request body: {"method":"eth_estimateGas","params":[{"data":"0x49ea6e7d0000...proofbytes-and-nullifier"}]}',
+    '',
+    'Details: fetch failed',
+    'Version: viem@2.58.10',
+  ].join('\n');
+  const out = oneLine(msg);
+  assert.ok(!out.includes('0x49ea6e7d'), 'calldata must be stripped: ' + out);
+  assert.ok(!out.includes('"method"'), 'request body must not survive: ' + out);
+  assert.ok(out.includes('Request body: <stripped>'), 'a placeholder keeps the shape readable: ' + out);
+  assert.ok(out.includes('Details: fetch failed'), 'the useful error must survive: ' + out);
+  assert.ok(out.includes('URL: http://127.0.0.1:1/'), 'the URL must survive: ' + out);
+  assert.ok(!out.includes('\n'), 'still one line');
+});
+
+test('oneLine strips a message that is ONLY a request body, and passes clean messages through', () => {
+  assert.equal(oneLine('Request body: {"secret":"x"}'), 'Request body: <stripped>');
+  assert.equal(oneLine('plain error'), 'plain error');
+  assert.equal(oneLine('multi\nline\nerror'), 'multi | line | error');
+  assert.ok(oneLine(undefined) === '');
+});
 
 test('single-hop XFF (overwrite-style proxy) is used as-is', () => {
   assert.equal(clientIpFromXff('203.0.113.7'), '203.0.113.7');

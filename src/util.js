@@ -34,9 +34,22 @@ export function log(level, msg, fields = undefined) {
   else console.log(line);
 }
 
-/** One-line-safe error message (strip newlines/CRs from any embedded text). */
+/**
+ * One-line-safe error message (strip newlines/CRs from any embedded text).
+ * Also strips JSON-RPC request bodies that viem embeds in HTTP errors
+ * ("Request body: {…}"): those can carry claim calldata — proof bytes,
+ * nullifier, recipient — which must never reach logs, especially for claims
+ * that never broadcast (e.g. RPC-outage fatals). The useful parts of the
+ * error (URL, Details, Version) survive.
+ */
 export function oneLine(s) {
-  return String(s ?? '').replace(/[\r\n]+/g, ' | ').slice(0, 500);
+  return String(s ?? '')
+    .replace(
+      /Request body:[\s\S]*?(?=(?:\n|^)\s*(?:Details:|Version:|URL:|Request body:)|$)/g,
+      'Request body: <stripped>',
+    )
+    .replace(/[\r\n]+/g, ' | ')
+    .slice(0, 500);
 }
 
 /**
