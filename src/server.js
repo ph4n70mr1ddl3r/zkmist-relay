@@ -112,21 +112,27 @@ function readBody(req) {
     const chunks = [];
     let size = 0;
     let done = false;
+    // Body-read failures (413/408) must NOT tear down the socket before the
+    // error response reaches the client — destroying the socket first turns
+    // a clean 413/408 into an opaque ECONNRESET. Data after the failure is
+    // simply discarded (never buffered); the router destroys the socket once
+    // the response has flushed (err.destroyAfterResponse), and
+    // server.requestTimeout (30s) reaps a client that never stops sending.
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      err.destroyAfterResponse = true;
+      reject(err);
+    };
     const timer = setTimeout(() => {
-      if (!done) {
-        done = true;
-        reject(httpError(408, 'request body timeout'));
-        req.destroy();
-      }
+      fail(httpError(408, 'request body timeout'));
     }, BODY_TIMEOUT_MS);
     req.on('data', (chunk) => {
       if (done) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        done = true;
-        clearTimeout(timer);
-        reject(httpError(413, `body too large (max ${MAX_BODY_BYTES} bytes)`));
-        req.destroy();
+        fail(httpError(413, `body too large (max ${MAX_BODY_BYTES} bytes)`));
         return;
       }
       chunks.push(chunk);
@@ -141,7 +147,7 @@ function readBody(req) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      reject(e);
+      reject(e); // transport-level failure — socket is already gone
     });
   });
 }
@@ -184,8 +190,16 @@ function requestIp(req) {
     // mint fresh keys or inject garbage keys.
     const xffIp = clientIpFromXff(req.headers['x-forwarded-for']);
     if (xffIp) return { key: xffIp, shared: false };
+    // Arrived from the proxy but WITHOUT a usable XFF hop (misconfigured
+    // proxy, health probe): the key is the PROXY's socket address standing
+    // in for many distinct clients — the one case that warrants the shared
+    // bucket's proportionally larger budget.
+    return { key: peer, shared: true };
   }
-  return { key: peer, shared: true };
+  // Direct connection (TRUST_PROXY=0, or a client bypassing the proxy): the
+  // socket address uniquely identifies THIS client, so it gets the normal
+  // per-IP budget — never the shared-bucket multiplier.
+  return { key: peer, shared: false };
 }
 
 function readViewContract(functionName, args = undefined) {
@@ -384,12 +398,21 @@ async function handleClaimPost(req, res) {
     relayer.releaseNullifier(claim.nullifier);
   }
 
-  // On-chain pre-flight: window + nullifier.
-  const windowOpen = await readViewContract('isClaimWindowOpen');
+  // On-chain pre-flight: window + nullifier. A transient RPC error here is
+  // a server-side outage, not a bad request — answer 503 (like the
+  // resubmission path below) instead of an unhandled 500.
+  let windowOpen, claimed;
+  try {
+    [windowOpen, claimed] = await Promise.all([
+      readViewContract('isClaimWindowOpen'),
+      readViewContract('isClaimed', [claim.nullifier]),
+    ]);
+  } catch {
+    throw httpError(503, 'RPC temporarily unavailable — cannot verify claim state; try again shortly');
+  }
   if (!windowOpen) {
     throw httpError(409, 'claim window is closed (deadline passed or claim cap reached)');
   }
-  const claimed = await readViewContract('isClaimed', [claim.nullifier]);
   if (claimed) {
     throw httpError(409, 'nullifier has already been claimed on-chain');
   }
@@ -690,6 +713,12 @@ const server = http.createServer(async (req, res) => {
       log('error', 'request failed', { path, error: oneLine(e.message), stack: oneLine(e.stack) });
     }
     send(res, statusOverride, payload);
+    if (e.destroyAfterResponse) {
+      // The 413/408 response is out — now reclaim the socket from a client
+      // that is still uploading (or stalling). 'close' fires after 'finish'
+      // on normal completion too, where destroy() is a harmless no-op.
+      res.on('close', () => req.destroy());
+    }
   } finally {
     // PRIVACY: method + path + status only. No IPs, no bodies, no headers.
     log('info', `${req.method} ${path} -> ${status}`, { ms: Date.now() - started });

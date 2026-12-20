@@ -1,0 +1,254 @@
+// Integration tests: the REAL server (src/server.js) against a minimal fake
+// Base JSON-RPC — no network, no key, DRY_RUN. Locks in HTTP-layer behavior
+// that unit tests can't reach:
+//   1. boot pinning + /health + /api/status
+//   2. dry-run claim happy path (validation → pre-flight → free simulation)
+//   3. 409 when the nullifier is already claimed on-chain
+//   4. direct-mode rate limit uses the NORMAL per-IP budget (RATE_MAX, not
+//      RATE_MAX × FALLBACK_RATE_MULTIPLIER — the 20× budget is only for the
+//      shared proxy-fallback bucket)
+//   5. oversized body → the client actually RECEIVES the 413 JSON (the socket
+//      must not be destroyed before the response flushes)
+// Run: npm test
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { getFunctionSelector, toHex } from 'viem';
+
+const REPO_ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const MERKLE_ROOT = '0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba';
+const AIRDROP = '0x4c750652c84ce52215c093bd693f63defdbae14a';
+const SEL = {
+  merkleRoot: getFunctionSelector('merkleRoot()'),
+  windowOpen: getFunctionSelector('isClaimWindowOpen()'),
+  claimed: getFunctionSelector('isClaimed(bytes32)'),
+  totalClaims: getFunctionSelector('totalClaims()'),
+  remaining: getFunctionSelector('claimsRemaining()'),
+};
+
+/** Claim a free TCP port (bind :0, read it, release — small race, fine for tests). */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+/** 32-byte ABI word for uint256/bool returns (viem decodes strictly). */
+const word = (n) => '0x' + n.toString(16).padStart(64, '0');
+
+/** Minimal JSON-RPC stub answering everything the server touches in DRY_RUN. */
+function startFakeRpc({ claimedNullifiers = [] } = {}) {
+  const handle = (method, params) => {
+    switch (method) {
+      case 'eth_chainId':
+        return toHex(8453n);
+      case 'eth_blockNumber':
+        return toHex(48275440n);
+      case 'eth_call': {
+        const data = params?.[0]?.data ?? '0x';
+        if (data.startsWith(SEL.merkleRoot)) return MERKLE_ROOT;
+        if (data.startsWith(SEL.windowOpen)) return word(1n);
+        if (data.startsWith(SEL.claimed)) {
+          const nullifier = '0x' + data.slice(2 + 8);
+          return claimedNullifiers.includes(nullifier) ? word(1n) : word(0n);
+        }
+        if (data.startsWith(SEL.totalClaims)) return word(0n);
+        if (data.startsWith(SEL.remaining)) return word(1_000_000n);
+        return word(0n);
+      }
+      case 'eth_getBlockByNumber':
+        return { baseFeePerGas: toHex(1_000n), number: toHex(48275440n) };
+      case 'eth_maxPriorityFeePerGas':
+        return toHex(1n);
+      case 'eth_estimateGas':
+        return toHex(404_000n);
+      default:
+        throw new Error('fake rpc: unsupported method ' + method);
+    }
+  };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      let out;
+      try {
+        const { method, params, id } = JSON.parse(body);
+        out = JSON.stringify({ jsonrpc: '2.0', id, result: handle(method, params) });
+      } catch (e) {
+        out = JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: String(e.message ?? e) } });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(out);
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+
+function startRelay({ port, rpcPort, rateMax, dataDir }) {
+  const proc = spawn(
+    process.execPath,
+    ['src/server.js'],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        DRY_RUN: '1',
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        BASE_RPC_URL: `http://127.0.0.1:${rpcPort}`,
+        RATE_MAX: String(rateMax),
+        RATE_WINDOW_MIN: '60',
+        DATA_DIR: dataDir,
+        LOG_LEVEL: 'warn',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  let log = '';
+  proc.stdout.on('data', (c) => (log += c));
+  proc.stderr.on('data', (c) => (log += c));
+  return { proc, log };
+}
+
+const until = async (fn, ms = 10_000, ctx = '') => {
+  const deadline = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > deadline) throw new Error('timeout' + (ctx ? `: ${ctx}` : ''));
+    await new Promise((r) => setTimeout(r, 50));
+  }
+};
+
+/** Wait for a relay instance to accept requests (polls /health — no log parsing). */
+const waitHealthy = async (port, ctx) => {
+  await until(async () => (await request(port, 'GET', '/health')).status === 200, 10_000, ctx);
+};
+
+function request(port, method, reqPath, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+      },
+      (res) => {
+        let b = '';
+        res.on('data', (c) => (b += c));
+        res.on('end', () => resolve({ status: res.statusCode, body: b }));
+      }
+    );
+    req.on('error', (e) => resolve({ status: 0, body: '', error: e.code ?? e.message }));
+    req.end(body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined);
+  });
+}
+
+// ── valid proof file (passes validateProofFile) ─────────────────────────────
+const VALID_PROOF = {
+  version: 2,
+  proofFormatVersion: 2,
+  proof: '0x' + 'ab'.repeat(1376),
+  nullifier: '0x' + '01'.padStart(64, '0'),
+  recipient: '0x1111111111111111111111111111111111111111',
+  claimAmount: '10000000000000000000000',
+  contractAddress: AIRDROP,
+  chainId: 8453,
+};
+
+test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delivery', { timeout: 60_000 }, async (t) => {
+  const rpcA = await startFakeRpc({ claimedNullifiers: ['0x' + '02'.padStart(64, '0')] });
+  t.after(() => rpcA.server.close());
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+  const { proc, log } = startRelay({ port, rpcPort: rpcA.port, rateMax: 10, dataDir });
+  t.after(() => {
+    proc.kill('SIGKILL');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  await waitHealthy(port, 'server did not start. Log:\n' + log);
+
+  await t.test('GET /health', async () => {
+    const r = await request(port, 'GET', '/health');
+    assert.equal(r.status, 200);
+    assert.equal(JSON.parse(r.body).ok, true);
+  });
+
+  await t.test('GET /api/status exposes airdrop + relay state from the (fake) chain', async () => {
+    const r = await request(port, 'GET', '/api/status');
+    assert.equal(r.status, 200);
+    const s = JSON.parse(r.body);
+    assert.equal(s.airdrop.merkleRoot, MERKLE_ROOT);
+    assert.equal(s.airdrop.claimWindowOpen, true);
+    assert.equal(s.airdrop.claimsRemaining, '1000000');
+    assert.equal(s.airdrop.totalClaims, '0');
+    assert.equal(s.rpcHealthy, true);
+    assert.equal(s.dryRun, true);
+  });
+
+  await t.test('POST /api/claim — valid proof passes free simulation in dry-run', async () => {
+    const r = await request(port, 'POST', '/api/claim', VALID_PROOF);
+    assert.equal(r.status, 200, r.body);
+    const b = JSON.parse(r.body);
+    assert.equal(b.dryRun, true);
+    assert.equal(b.simulation, 'pass');
+    assert.equal(b.gasEstimate, '404000');
+    assert.equal(b.nullifier, VALID_PROOF.nullifier);
+    assert.equal(b.recipient, VALID_PROOF.recipient);
+  });
+
+  await t.test('POST /api/claim — nullifier already claimed on-chain → 409 (pre-flight)', async () => {
+    // The stub answers isClaimed(...) = true for this nullifier.
+    const r = await request(port, 'POST', '/api/claim', {
+      ...VALID_PROOF,
+      nullifier: '0x' + '02'.padStart(64, '0'),
+    });
+    assert.equal(r.status, 409, r.body);
+    assert.ok(JSON.parse(r.body).error.includes('already been claimed'));
+  });
+
+  await t.test('GET /api/claim/:id — unknown id → 404', async () => {
+    const r = await request(port, 'GET', '/api/claim/00000000-0000-4000-8000-000000000000');
+    assert.equal(r.status, 404);
+  });
+
+  await t.test('oversized body → the client RECEIVES a 413 JSON response (no ECONNRESET)', async () => {
+    const r = await request(port, 'POST', '/api/claim', JSON.stringify({ proof: 'a'.repeat(70_000) }));
+    assert.equal(r.error, undefined, 'expected an HTTP response, got a socket error: ' + r.error);
+    assert.equal(r.status, 413, r.body);
+    assert.ok(r.body.includes('body too large'));
+  });
+
+  await t.test('direct-mode rate limit uses the NORMAL budget (RATE_MAX, not ×20)', async () => {
+    // Fresh relay with RATE_MAX=1: request 1 must pass the rate gate (reach
+    // validation), request 2 must be 429 — NOT allowed through by the shared
+    // fallback multiplier, which applies only to the proxy bucket.
+    const port3 = await freePort();
+    const dataDir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+    const relay3 = startRelay({ port: port3, rpcPort: rpcA.port, rateMax: 1, dataDir: dataDir3 });
+    t.after(() => {
+      relay3.proc.kill('SIGKILL');
+      fs.rmSync(dataDir3, { recursive: true, force: true });
+    });
+    await waitHealthy(port3, 'relay3 did not start:\n' + relay3.log);
+    const junk = { junk: true }; // validation fails (400) — proves the rate gate was passed
+    const r1 = await request(port3, 'POST', '/api/claim', junk);
+    assert.equal(r1.status, 400, 'request 1 must pass the rate gate, got ' + r1.status);
+    const r2 = await request(port3, 'POST', '/api/claim', junk);
+    assert.equal(r2.status, 429, 'request 2 must be rate-limited, got ' + r2.status);
+    const r3 = await request(port3, 'POST', '/api/claim', junk);
+    assert.equal(r3.status, 429);
+  });
+});
