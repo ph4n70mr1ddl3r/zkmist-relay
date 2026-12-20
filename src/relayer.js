@@ -44,6 +44,33 @@ function revertReason(e) {
 
 const TERMINAL_STATES = new Set(['mined', 'failed', 'unknown']);
 
+const RPC_RETRY_ATTEMPTS = 3;
+const RPC_RETRY_DELAY_MS = 1_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Retry a READ-ONLY RPC call a few times: a transient blip (load-balancer
+ * hiccup, provider rate limit, reconnect) must not permanently fail an
+ * otherwise-validated claim. Idempotent reads only — never sendTransaction.
+ * Throws a descriptive error once all attempts are exhausted.
+ */
+async function rpcRetry(fn, label) {
+  let lastErr;
+  for (let attempt = 1; attempt <= RPC_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (attempt < RPC_RETRY_ATTEMPTS) await sleep(RPC_RETRY_DELAY_MS);
+    }
+  }
+  throw new Error(
+    `transient RPC failure (${label}) after ${RPC_RETRY_ATTEMPTS} attempts: ` +
+      oneLine(lastErr?.shortMessage ?? lastErr?.message)
+  );
+}
+
 export class Relayer {
   /**
    * @param {object} opts
@@ -187,7 +214,7 @@ export class Relayer {
     } catch {
       /* fall through to block-based estimate */
     }
-    const block = await this.publicClient.getBlock({ blockTag: 'latest' });
+    const block = await rpcRetry(() => this.publicClient.getBlock({ blockTag: 'latest' }), 'fee estimation');
     const base = block.baseFeePerGas ?? parseGwei('0.05');
     const prio = parseGwei('0.005');
     return { maxFeePerGas: base * 2n + prio, maxPriorityFeePerGas: prio };
@@ -371,8 +398,16 @@ export class Relayer {
       }
     } catch { /* proceed — estimateGas/simulation re-checks */ }
 
-    // Fees + gas + funds.
-    const fees0 = await this.#currentFees();
+    // Fees + gas + funds. Fee/balance/nonce reads are retried (rpcRetry); if
+    // the RPC is genuinely down the claim fails WITHOUT broadcasting via
+    // #failTransient — never an opaque "internal relay error" for what is a
+    // relay-side outage, and never a broadcast on unverified grounds.
+    let fees0;
+    try {
+      fees0 = await this.#currentFees();
+    } catch (e) {
+      return this.#failTransient(rec, e, 'fee estimation');
+    }
     let gas;
     try {
       const est = await this.publicClient.estimateGas({
@@ -399,7 +434,15 @@ export class Relayer {
     if (gas < GAS_MIN) gas = GAS_MIN;
     if (gas > GAS_MAX) gas = GAS_MAX;
 
-    const balance = await this.publicClient.getBalance({ address: this.account.address });
+    let balance;
+    try {
+      balance = await rpcRetry(
+        () => this.publicClient.getBalance({ address: this.account.address }),
+        'balance lookup',
+      );
+    } catch (e) {
+      return this.#failTransient(rec, e, 'balance lookup');
+    }
     this.cachedBalanceWei = balance;
     const worstCost = gas * this.#bumpFees(fees0, MAX_FEE_ESCALATIONS).maxFeePerGas;
     if (balance < worstCost + RESERVE_WEI) {
@@ -411,14 +454,21 @@ export class Relayer {
       return;
     }
 
-    // Send + escalate.
-    let nonce = null;
+    // Send + escalate. The nonce is fetched once, up front (same semantics as
+    // the previous in-loop attempt-0 fetch), and retried like every other
+    // read-only call.
+    let nonce;
+    try {
+      nonce = await rpcRetry(
+        () => this.publicClient.getTransactionCount(this.account.address, 'pending'),
+        'nonce lookup',
+      );
+    } catch (e) {
+      return this.#failTransient(rec, e, 'nonce lookup');
+    }
     let fees = fees0;
     for (let attempt = 0; attempt <= MAX_FEE_ESCALATIONS; attempt++) {
       fees = this.#bumpFees(fees0, attempt);
-      if (attempt === 0) {
-        nonce = await this.publicClient.getTransactionCount(this.account.address, 'pending');
-      }
       let hash;
       try {
         hash = await this.walletClient.sendTransaction({
@@ -519,6 +569,26 @@ export class Relayer {
         txHash: rec.txHash,
       });
     }
+  }
+
+  /**
+   * All RPC retries exhausted for a read-only pre-broadcast step: fail the
+   * claim WITHOUT broadcasting. No gas is spent, the nullifier stays
+   * resubmittable, and the claimant gets an actionable message instead of an
+   * opaque internal error.
+   */
+  #failTransient(rec, e, label) {
+    rec.state = 'failed';
+    rec.error =
+      'relay RPC temporarily unavailable (' +
+      label +
+      ') — the claim was NOT submitted and no gas was spent; please resubmit shortly';
+    this.#save();
+    log('warn', 'claim failed on persistent RPC errors (nothing broadcast)', {
+      id: rec.id,
+      phase: label,
+      error: oneLine(e.message),
+    });
   }
 
   #finalize(rec, receipt) {

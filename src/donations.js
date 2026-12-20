@@ -74,7 +74,17 @@ export class DonationTracker {
     const head = await this.publicClient.getBlockNumber();
 
     if (this.lastScanned === null) {
-      this.lastScanned = this.scanFrom !== null && this.scanFrom <= head ? this.scanFrom : head;
+      // `lastScanned` is the highest block FULLY processed, so the resume
+      // point starts one BELOW the first block we want examined: a
+      // DONATION_SCAN_FROM backfill must include the block named in the
+      // config, and a fresh live scan re-checks the boot head block (a
+      // donation mined in the very block seen at startup is not missed).
+      // The seenTxHashes dedup guard makes any overlap safe.
+      if (this.scanFrom !== null && this.scanFrom <= head) {
+        this.lastScanned = this.scanFrom - 1n;
+      } else {
+        this.lastScanned = head - 1n;
+      }
     }
 
     // 1) confirm previously-seen donations

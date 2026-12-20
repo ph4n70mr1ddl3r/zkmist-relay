@@ -82,6 +82,25 @@ test('donations confirm after N blocks', async () => {
   assert.equal(store.data.donations[0].confirmed, true);
 });
 
+test('DONATION_SCAN_FROM is inclusive — a donation in the configured block itself is counted', async () => {
+  const store = fakeStore();
+  const chain = makeChain([{ blockNumber: 100, tx: { hash: '0xtxb', from: DONOR, to: RELAY, value: 3n } }], 100);
+  const tracker = makeTracker(chain, store, { scanFrom: 100n });
+  await tracker.pollOnce();
+  assert.equal(store.data.donations.length, 1, 'the scanFrom block itself must be scanned (no off-by-one)');
+  assert.equal(store.data.donations[0].txHash, '0xtxb');
+  assert.equal(store.data.lastScanned, 100);
+});
+
+test('fresh live scan (no scanFrom): a donation mined in the boot head block is not missed', async () => {
+  const store = fakeStore();
+  const chain = makeChain([{ blockNumber: 100, tx: { hash: '0xtxh', from: DONOR, to: RELAY, value: 3n } }], 100);
+  const tracker = makeTracker(chain, store);
+  await tracker.pollOnce();
+  assert.equal(store.data.donations.length, 1, 'the boot head block must be re-checked');
+  assert.equal(store.data.lastScanned, 100);
+});
+
 test('only inbound positive-value transfers to the relay are recorded', async () => {
   const store = fakeStore();
   const txs = [

@@ -418,7 +418,15 @@ async function handleClaimPost(req, res) {
   }
 
   // Gas simulation — invalid proofs are rejected here, free of charge.
-  const sim = await relayer.simulate(claim);
+  // simulate() only throws when fee estimation is exhausted (estimate +
+  // fallback both down after retries) — a relay-side RPC outage: answer 503
+  // like the pre-flight reads above instead of an opaque 500.
+  let sim;
+  try {
+    sim = await relayer.simulate(claim);
+  } catch {
+    throw httpError(503, 'RPC temporarily unavailable — cannot simulate claim; try again shortly');
+  }
   if (!sim.ok) {
     throw httpError(422, sim.reason, { hint: 'run `zkmist verify <proof.json>` locally to debug' });
   }
@@ -735,7 +743,14 @@ async function main() {
   relayer.start();
   await relayer.refreshBalance(); // populate the cache BEFORE accepting traffic (avoids spurious boot-time 503s)
   tracker.start();
-  await new Promise((resolve) => server.listen(config.port, config.host, resolve));
+  await new Promise((resolve, reject) => {
+    // Without an 'error' listener, a listen failure (EADDRINUSE, bad host…)
+    // emits an unhandled 'error' event — a raw stack trace that bypasses
+    // main().catch and the structured fatal-startup log. Rejecting routes it
+    // through the normal fatal-error path instead.
+    server.once('error', reject);
+    server.listen(config.port, config.host, resolve);
+  });
   log('info', `relay listening`, { url: `http://${config.host}:${config.port}` });
   if (config.dryRun) {
     log('warn', 'DRY_RUN mode: claims are validated + simulated but never broadcast');

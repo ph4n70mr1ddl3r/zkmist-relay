@@ -128,6 +128,69 @@ test('lifetime gas total survives record pruning (persisted running total)', asy
   );
 });
 
+/**
+ * Client double for the transient-failure tests: fee estimation always
+ * falls back to getBlock (which fails `failBlockTimes` times), balance
+ * lookups fail `failBalanceTimes` times, nonce lookups fail
+ * `failNonceTimes` times — each once per call, then recover.
+ */
+function makeFlakyClients({ failBlockTimes = 0, failBalanceTimes = 0, failNonceTimes = 0 }) {
+  const counts = { send: 0, block: 0, balance: 0, nonce: 0 };
+  const flaky = (budget, label) => async () => {
+    if (budget.value > 0) {
+      budget.value -= 1;
+      throw new Error('flaky ' + label + ' blip');
+    }
+  };
+  const blockBudget = { value: failBlockTimes };
+  const balanceBudget = { value: failBalanceTimes };
+  const nonceBudget = { value: failNonceTimes };
+  const publicClient = {
+    async readContract({ functionName }) {
+      if (functionName === 'isClaimWindowOpen') return true;
+      if (functionName === 'isClaimed') return false;
+      throw new Error('unexpected readContract: ' + functionName);
+    },
+    async estimateFeesPerGas() {
+      throw new Error('fees endpoint down'); // forces the getBlock fallback
+    },
+    async getBlock() {
+      counts.block += 1;
+      await flaky(blockBudget, 'getBlock')();
+      return { baseFeePerGas: 1_000n };
+    },
+    async estimateGas() {
+      return 400_000n;
+    },
+    async getBalance() {
+      counts.balance += 1;
+      await flaky(balanceBudget, 'getBalance')();
+      return 10n ** 18n;
+    },
+    async getTransactionCount() {
+      counts.nonce += 1;
+      await flaky(nonceBudget, 'getTransactionCount')();
+      return 5n;
+    },
+    async waitForTransactionReceipt() {
+      return {
+        status: 'success',
+        transactionHash: '0xmined',
+        blockNumber: 123n,
+        gasUsed: 404_000n,
+        effectiveGasPrice: 10n,
+      };
+    },
+  };
+  const walletClient = {
+    async sendTransaction() {
+      counts.send += 1;
+      return '0xhash' + counts.send;
+    },
+  };
+  return { publicClient, walletClient, counts };
+}
+
 async function until(fn, ms = 3000) {
   const deadline = Date.now() + ms;
   while (!fn()) {
@@ -135,6 +198,37 @@ async function until(fn, ms = 3000) {
     await new Promise((r) => setTimeout(r, 5));
   }
 }
+
+test('transient RPC blips are retried — one flaky fee/balance/nonce read does not fail the claim', async () => {
+  const store = fakeStore();
+  const clients = makeFlakyClients({ failBlockTimes: 1, failBalanceTimes: 1, failNonceTimes: 1 });
+  const relayer = makeRelayer(clients, store);
+
+  const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => rec.state === 'mined', 15_000);
+
+  assert.equal(rec.state, 'mined', 'a single blip per read must be retried away');
+  assert.equal(clients.counts.send, 1);
+  assert.equal(clients.counts.block, 2, 'getBlock was retried once after the blip');
+  assert.equal(clients.counts.balance, 2);
+  assert.equal(clients.counts.nonce, 2);
+});
+
+test('persistent RPC failure before broadcast fails the claim with a resubmit-friendly error, nothing sent', { timeout: 20_000 }, async () => {
+  const store = fakeStore();
+  // Every fee-fallback getBlock call fails → retries exhaust → #failTransient.
+  const clients = makeFlakyClients({ failBlockTimes: Number.POSITIVE_INFINITY });
+  const relayer = makeRelayer(clients, store);
+
+  const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
+  await until(() => rec.state === 'failed', 15_000);
+
+  assert.equal(rec.state, 'failed');
+  assert.ok(rec.error.includes('NOT submitted'), 'claimant must be told nothing was broadcast: ' + rec.error);
+  assert.ok(rec.error.includes('resubmit'), 'claimant must be told how to proceed: ' + rec.error);
+  assert.ok(!rec.error.includes('internal relay error'), 'must not surface as an opaque internal error');
+  assert.equal(clients.counts.send, 0, 'no tx may be broadcast when the RPC is down');
+});
 
 test('broadcast state (txHash) is flushed to disk synchronously, before the receipt wait', async () => {
   const store = fakeStore();

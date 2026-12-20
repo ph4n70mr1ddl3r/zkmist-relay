@@ -251,4 +251,41 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
     const r3 = await request(port3, 'POST', '/api/claim', junk);
     assert.equal(r3.status, 429);
   });
+
+  await t.test('port already in use → structured fatal-startup log + exit 1 (no raw crash)', async () => {
+    const blocker = net.createServer();
+    const busyPort = await new Promise((resolve) =>
+      blocker.listen(0, '127.0.0.1', () => resolve(blocker.address().port))
+    );
+    const dataDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-eaddr-'));
+    const proc2 = spawn(process.execPath, ['src/server.js'], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        DRY_RUN: '1',
+        PORT: String(busyPort),
+        HOST: '127.0.0.1',
+        BASE_RPC_URL: `http://127.0.0.1:${rpcA.port}`,
+        DATA_DIR: dataDir2,
+        LOG_LEVEL: 'info',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log2 = '';
+    proc2.stdout.on('data', (c) => (log2 += c));
+    proc2.stderr.on('data', (c) => (log2 += c));
+    const code = await new Promise((resolve) => proc2.on('exit', (c) => resolve(c)));
+    blocker.close();
+    fs.rmSync(dataDir2, { recursive: true, force: true });
+
+    assert.equal(code, 1, 'the process must still exit non-zero');
+    const line = log2.split('\n').find((l) => l.includes('fatal startup error'));
+    assert.ok(line, 'must log the structured fatal startup error, got:\n' + log2);
+    const parsed = JSON.parse(line);
+    assert.ok(
+      parsed.error.includes('EADDRINUSE'),
+      'the structured error must name the cause: ' + parsed.error
+    );
+    assert.ok(!log2.includes('node:events'), 'must not dump a raw unhandled-error stack trace');
+  });
 });
