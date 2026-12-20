@@ -15,6 +15,11 @@
 //   but not attributed in this ledger.
 
 export class DonationTracker {
+  // Guard for stop() racing an in-flight tick: without it, the finally in
+  // start()'s tick re-arms the timer after stop() and polling silently
+  // continues (extra poll during shutdown; leaked live timer in tests).
+  #stopped = false;
+
   /**
    * @param {object} opts
    * @param {import('viem').PublicClient} opts.publicClient
@@ -46,12 +51,14 @@ export class DonationTracker {
 
   start(intervalMs = 2500) {
     if (!this.relayAddress) return; // dry-run
+    this.#stopped = false;
     const tick = async () => {
       try {
         await this.pollOnce();
       } catch (e) {
         this.log('warn', 'donation scan failed', { error: e.shortMessage ?? e.message });
       } finally {
+        if (this.#stopped) return; // stop() landed mid-tick — do NOT re-arm
         this.timer = setTimeout(tick, intervalMs);
         this.timer.unref?.();
       }
@@ -66,6 +73,7 @@ export class DonationTracker {
   }
 
   stop() {
+    this.#stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }

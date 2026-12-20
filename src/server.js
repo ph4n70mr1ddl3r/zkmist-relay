@@ -212,18 +212,31 @@ function readViewContract(functionName, args = undefined) {
 }
 
 // Cached airdrop chain-state (TTL ~6s) so polling /api/status stays cheap.
-let airdropCache = { at: 0, data: null };
-async function airdropState() {
-  const now = Date.now();
-  if (airdropCache.data && now - airdropCache.at < 6000) return airdropCache.data;
-  const [windowOpen, totalClaims, remaining] = await Promise.all([
-    readViewContract('isClaimWindowOpen'),
-    readViewContract('totalClaims'),
-    readViewContract('claimsRemaining'),
-  ]);
-  airdropCache = {
-    at: now,
-    data: {
+// FAILURES are negative-cached for the same window, and concurrent misses
+// share a single in-flight fetch: during an RPC outage a poller burst
+// collapses into ONE upstream attempt batch per window (a hanging eth_call
+// would otherwise be re-issued per request — up to 9 hanging attempts per
+// status request) and callers get an immediate 503 instead of hanging for
+// the full transport retry cycle.
+let airdropCache = { at: 0, data: null, failedAt: 0 };
+let airdropFetch = null; // single-flight handle
+const AIRDROP_STATE_TTL_MS = 6000;
+
+function airdropUnavailable() {
+  return httpError(503, 'RPC temporarily unavailable — airdrop state unavailable; try again shortly');
+}
+
+async function fetchAirdropState() {
+  // Timestamps are taken at COMPLETION, not start: a hanging fetch can take
+  // the full transport retry cycle (~60s), and a start-stamped TTL would be
+  // expired before the result/failure ever lands, defeating the collapse.
+  try {
+    const [windowOpen, totalClaims, remaining] = await Promise.all([
+      readViewContract('isClaimWindowOpen'),
+      readViewContract('totalClaims'),
+      readViewContract('claimsRemaining'),
+    ]);
+    const data = {
       address: AIRDROP_ADDRESS,
       token: ZKM_TOKEN_ADDRESS,
       merkleRoot: MERKLE_ROOT,
@@ -233,9 +246,32 @@ async function airdropState() {
       claimAmountWei: CLAIM_AMOUNT_WEI.toString(),
       claimDeadlineTs: CLAIM_DEADLINE_TS.toString(),
       claimDeadlineIso: new Date(Number(CLAIM_DEADLINE_TS) * 1000).toISOString(),
-    },
-  };
-  return airdropCache.data;
+    };
+    airdropCache = { at: Date.now(), data, failedAt: 0 };
+    return data;
+  } catch (e) {
+    airdropCache = { at: 0, data: null, failedAt: Date.now() };
+    log('warn', 'airdrop state fetch failed — negative-cached as 503 for one TTL window', {
+      error: oneLine(e.message),
+    });
+    throw airdropUnavailable();
+  }
+}
+
+async function airdropState() {
+  const now = Date.now();
+  if (airdropCache.data && now - airdropCache.at < AIRDROP_STATE_TTL_MS) return airdropCache.data;
+  if (now - airdropCache.failedAt < AIRDROP_STATE_TTL_MS) {
+    const err = airdropUnavailable();
+    err.quiet = true; // collapsed repeat — router skips the per-request error+stack log
+    throw err;
+  }
+  if (!airdropFetch) {
+    airdropFetch = fetchAirdropState().finally(() => {
+      airdropFetch = null;
+    });
+  }
+  return airdropFetch;
 }
 
 let feesCache = { at: 0, data: null };
@@ -717,7 +753,7 @@ const server = http.createServer(async (req, res) => {
       error: typeof e.message === 'string' ? e.message : 'internal error',
       ...(e.extra ?? {}),
     };
-    if (statusOverride >= 500) {
+    if (statusOverride >= 500 && !e.quiet) {
       log('error', 'request failed', { path, error: oneLine(e.message), stack: oneLine(e.stack) });
     }
     send(res, statusOverride, payload);

@@ -51,6 +51,26 @@ test('corrupt store file is preserved (renamed aside), never silently overwritte
   }
 });
 
+test('saveNow leaves no temp files behind across repeated save cycles', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'store.json');
+  try {
+    const store = new JsonStore(file, { submissions: [] });
+    store.data.submissions.push({ id: 'x' });
+    store.scheduleSave();
+    store.flush();
+    store.data.submissions.push({ id: 'y' });
+    store.scheduleSave();
+    store.flush();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(saved.submissions.length, 2, 'both saves landed');
+    const leftovers = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'no .tmp files may linger after successful saves');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('non-object top-level JSON (array) is treated as corrupt and moved aside', () => {
   const dir = tmpDir();
   const file = path.join(dir, 'store.json');

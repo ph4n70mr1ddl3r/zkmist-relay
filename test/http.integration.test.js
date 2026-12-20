@@ -49,6 +49,10 @@ const word = (n) => '0x' + n.toString(16).padStart(64, '0');
 
 /** Minimal JSON-RPC stub answering everything the server touches in DRY_RUN. */
 function startFakeRpc({ claimedNullifiers = [] } = {}) {
+  // Mutable test controls: failFastEthCall simulates an RPC outage for eth_call
+  // only (other methods keep working); ethCalls counts attempts so tests can
+  // assert that negative-cached failures issue ZERO upstream reads.
+  const state = { failFastEthCall: false, ethCalls: 0 };
   const handle = (method, params) => {
     switch (method) {
       case 'eth_chainId':
@@ -56,6 +60,8 @@ function startFakeRpc({ claimedNullifiers = [] } = {}) {
       case 'eth_blockNumber':
         return toHex(48275440n);
       case 'eth_call': {
+        state.ethCalls++;
+        if (state.failFastEthCall) throw new Error('fake rpc: eth_call outage');
         const data = params?.[0]?.data ?? '0x';
         if (data.startsWith(SEL.merkleRoot)) return MERKLE_ROOT;
         if (data.startsWith(SEL.windowOpen)) return word(1n);
@@ -92,7 +98,7 @@ function startFakeRpc({ claimedNullifiers = [] } = {}) {
       res.end(out);
     });
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, state })));
 }
 
 function startRelay({ port, rpcPort, rateMax, dataDir }) {
@@ -287,5 +293,37 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
       'the structured error must name the cause: ' + parsed.error
     );
     assert.ok(!log2.includes('node:events'), 'must not dump a raw unhandled-error stack trace');
+  });
+
+  await t.test('RPC outage: /api/status failures are negative-cached — repeats 503 instantly with zero extra eth_calls', async () => {
+    rpcA.state.failFastEthCall = true;
+    try {
+      // Earlier subtests populated the ~6s SUCCESS cache; poll until it expires
+      // and the outage is actually observed (first non-200). The polls before
+      // expiry are cache hits (zero eth_calls); the first uncached one goes
+      // upstream, fails, and arms the negative cache.
+      const before = rpcA.state.ethCalls;
+      let r1 = await request(port, 'GET', '/api/status');
+      const deadline = Date.now() + 15_000;
+      while (r1.status === 200 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 500));
+        r1 = await request(port, 'GET', '/api/status');
+      }
+      assert.equal(r1.status, 503, 'status during an eth_call outage must 503, got ' + r1.status);
+      const afterFirst = rpcA.state.ethCalls - before;
+      assert.ok(afterFirst > 0, 'the first (uncached) 503 must attempt upstream reads');
+
+      // Repeat within the TTL window: served from the negative cache —
+      // instant, and it must NOT re-issue a single eth_call to the RPC.
+      const t1 = Date.now();
+      const r2 = await request(port, 'GET', '/api/status');
+      const r2ms = Date.now() - t1;
+      const delta = rpcA.state.ethCalls - (before + afterFirst);
+      assert.equal(r2.status, 503);
+      assert.equal(delta, 0, `repeat 503 must not touch the RPC (issued ${delta} eth_calls)`);
+      assert.ok(r2ms < 1000, `repeat 503 must be immediate, took ${r2ms}ms`);
+    } finally {
+      rpcA.state.failFastEthCall = false;
+    }
   });
 });

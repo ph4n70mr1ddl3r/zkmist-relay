@@ -79,16 +79,36 @@ export class JsonStore {
     this.#timer.unref?.();
   }
 
-  /** Synchronous atomic save. */
+  /** Synchronous atomic save: write → fsync → rename (→ best-effort dir fsync). */
   saveNow() {
     if (!this.#dirty && fs.existsSync(this.path)) return;
     const dir = path.dirname(this.path);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = path.join(dir, `.${path.basename(this.path)}.${process.pid}.tmp`);
     try {
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+      // The bytes must reach stable storage BEFORE the rename becomes visible,
+      // so the crash-safety contract (a broadcast txHash survives) covers host
+      // power loss, not just process crashes — a plain writeFileSync only
+      // guarantees the latter.
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(this.data, null, 2));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, this.path);
       this.#dirty = false;
+      // Best-effort: make the rename itself durable. Opening a directory is
+      // not portable to every platform — skip silently where unsupported.
+      try {
+        const dfd = fs.openSync(dir, 'r');
+        try {
+          fs.fsyncSync(dfd);
+        } finally {
+          fs.closeSync(dfd);
+        }
+      } catch { /* directory fsync unavailable — best effort */ }
     } catch (e) {
       log('error', `store: failed to persist ${this.path}`, { error: e.message });
       try { fs.rmSync(tmp, { force: true }); } catch {}

@@ -101,6 +101,21 @@ test('fresh live scan (no scanFrom): a donation mined in the boot head block is 
   assert.equal(store.data.lastScanned, 100);
 });
 
+test('stop() during an in-flight tick does not re-arm the poll timer', async () => {
+  const store = fakeStore();
+  const chain = {
+    // Slow getBlockNumber: the first tick is IN FLIGHT when stop() lands.
+    getBlockNumber: () => new Promise((res) => setTimeout(() => res(100n), 250)),
+    getBlock: async () => ({ transactions: [] }),
+  };
+  const tracker = makeTracker(chain, store);
+  tracker.start(50);
+  await new Promise((r) => setTimeout(r, 50)); // tick is now pending on getBlockNumber
+  tracker.stop();
+  await new Promise((r) => setTimeout(r, 400)); // let the in-flight tick settle
+  assert.equal(tracker.timer, null, 'an in-flight tick must NOT re-arm the timer after stop()');
+});
+
 test('only inbound positive-value transfers to the relay are recorded', async () => {
   const store = fakeStore();
   const txs = [
