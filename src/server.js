@@ -39,7 +39,13 @@ loadEnvFile();
 const config = loadConfig();
 setLogLevel(config.logLevel);
 
-const transport = httpTransport(config.rpcUrl, { timeout: 20_000, retryCount: 2 });
+// Per-request RPC timeout. Base RPCs answer in well under a couple of
+// seconds even when busy; 8s per attempt × 3 attempts (retryCount 2) bounds
+// a HANGING provider's first-failure latency to ~25s instead of ~60s+, after
+// which the airdrop-state negative cache serves instant 503s. Legit slow
+// calls (full-block donation scans, broadcasts, receipt polls — each poll is
+// its own request) still have ample headroom.
+const transport = httpTransport(config.rpcUrl, { timeout: 8_000, retryCount: 2 });
 const publicClient = createPublicClient({ chain: base, transport });
 const walletClient = config.account
   ? createWalletClient({ account: config.account, chain: base, transport })
