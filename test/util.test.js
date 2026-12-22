@@ -24,6 +24,20 @@ test('oneLine strips viem JSON-RPC request bodies (may embed claim calldata)', (
   assert.ok(!out.includes('\n'), 'still one line');
 });
 
+test('oneLine reduces URLs to their origin — paths, queries and userinfo may embed RPC keys', () => {
+  for (const url of [
+    'https://base.example.com/v3/SECRETKEY',
+    'https://base.example.com/?apikey=SECRETKEY',
+    'https://user:SECRETKEY@base.example.com/',
+    'wss://base.example.com/ws/SECRETKEY',
+  ]) {
+    const out = oneLine(`HTTP request failed.\n\nURL: ${url}\nDetails: fetch failed`);
+    assert.ok(!out.includes('SECRETKEY'), out);
+    assert.ok(out.includes('base.example.com'), 'the host must survive: ' + out);
+    assert.ok(out.includes('Details: fetch failed'), out);
+  }
+});
+
 test('oneLine strips a message that is ONLY a request body, and passes clean messages through', () => {
   assert.equal(oneLine('Request body: {"secret":"x"}'), 'Request body: <stripped>');
   assert.equal(oneLine('plain error'), 'plain error');

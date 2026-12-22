@@ -88,3 +88,26 @@ test('TRUST_PROXY=1 warns at boot that XFF must be set by the proxy (fallback bu
     'boot warning must explain the XFF requirement'
   );
 });
+
+test('DRY_RUN / TRUST_PROXY accept common spellings and refuse anything unrecognized', () => {
+  const load = (env) => {
+    let cfg;
+    captureConsoleLogs(() => (cfg = loadConfig(env)));
+    return cfg;
+  };
+  const RELAY_PRIVATE_KEY = '0x' + '01'.repeat(32);
+  for (const v of ['1', 'true', 'TRUE', 'yes', 'on', ' 1 ']) {
+    assert.equal(load({ DRY_RUN: v, RELAY_PRIVATE_KEY }).dryRun, true, `DRY_RUN=${v}`);
+  }
+  for (const v of ['0', 'false', 'no', 'off', '', undefined]) {
+    assert.equal(load({ DRY_RUN: v, RELAY_PRIVATE_KEY }).dryRun, false, `DRY_RUN=${v}`);
+  }
+  assert.throws(() => load({ DRY_RUN: 'ture', RELAY_PRIVATE_KEY }), /Invalid DRY_RUN/);
+  assert.throws(() => load({ DRY_RUN: '1', TRUST_PROXY: 'maybe' }), /Invalid TRUST_PROXY/);
+});
+
+test('default minimum balance strands at most 0.001 ETH of donations', () => {
+  let cfg;
+  captureConsoleLogs(() => (cfg = loadConfig({ DRY_RUN: '1' })));
+  assert.equal(cfg.minRelayBalanceWei, 10n ** 15n);
+});

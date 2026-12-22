@@ -5,22 +5,25 @@
 //   relay can never redirect funds — it can only choose WHEN (and whether)
 //   to broadcast.
 // - Every submission is gas-simulated before signing; invalid proofs are
-//   rejected for free (the relay never burns gas on reverting txs).
+//   rejected for free. If the chain can't be read, nothing is broadcast.
 // - Strictly sequential txs with explicit nonces => no nonce collisions.
+// - The signed tx and its hash are on disk BEFORE it is sent, so a timeout or
+//   crash mid-send never loses track of a tx that may have landed.
+// - One claim never has live txs at two nonces (see openNonce), so at most
+//   one of its txs can ever be mined.
 // - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps).
 // - Balance guard: the relay refuses to queue when donations run dry and
 //   flags itself as needing donations instead of silently failing.
 
-import { encodeFunctionData, formatEther, formatGwei, parseEther, parseGwei } from 'viem';
+import { encodeFunctionData, formatEther, formatGwei, keccak256, parseEther, parseGwei } from 'viem';
 import { randomUUID } from 'node:crypto';
-import { AIRDROP_ADDRESS, AIRDROP_VIEW_ABI, CLAIM_ABI } from './constants.js';
+import { AIRDROP_ADDRESS, AIRDROP_VIEW_ABI, CHAIN_ID, CLAIM_ABI } from './constants.js';
 import { log, oneLine } from './util.js';
 
 const MAX_FEE_ESCALATIONS = 3;
 const RECEIPT_TIMEOUT_MS = 45_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
-const GAS_FALLBACK = 700_000n; // mirrors the CLI's FALLBACK_GAS_LIMIT
 const RESERVE_WEI = parseEther('0.00005');
 const MAX_PERSISTED_RECORDS = 1000;
 
@@ -33,13 +36,32 @@ const KNOWN_REVERTS = [
   ['Recipient cannot be zero', 'recipient cannot be the zero address'],
 ];
 
-/** Extract a human-readable revert reason from a viem error, if any. */
+/**
+ * Human-readable reason if the node executed the call and it failed (revert,
+ * out of gas, bad opcode); null for anything else, i.e. an RPC problem.
+ */
 function revertReason(e) {
   const s = `${e?.shortMessage ?? ''} ${e?.message ?? ''} ${e?.cause?.message ?? ''}`;
   for (const [needle, msg] of KNOWN_REVERTS) {
     if (s.includes(needle)) return msg;
   }
-  return /revert/i.test(s) ? 'simulation reverted: ' + oneLine(s).slice(0, 220) : null;
+  return /revert|gas required exceeds allowance|out of gas|invalid opcode/i.test(s) ? 'simulation reverted: ' + oneLine(s).slice(0, 220) : null;
+}
+
+/**
+ * Classify a sendRawTransaction error:
+ *   'known'    — the node already has this exact tx; same as success
+ *   'rejected' — the node answered and refused it; it is not in the mempool
+ *   'maybe'    — timeout, HTTP or internal error; the tx may have been accepted
+ */
+function sendOutcome(e) {
+  for (let c = e, depth = 0; c && depth < 10; c = c.cause, depth++) {
+    if (c.name !== 'RpcRequestError') continue;
+    if (/already known|already imported|known transaction/i.test(c.details ?? '')) return 'known';
+    // -32603 internal / -32005 limit: often a proxy speaking, not the node.
+    return c.code === -32603 || c.code === -32005 ? 'maybe' : 'rejected';
+  }
+  return 'maybe';
 }
 
 const TERMINAL_STATES = new Set(['mined', 'failed', 'unknown']);
@@ -53,14 +75,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Retry a READ-ONLY RPC call a few times: a transient blip (load-balancer
  * hiccup, provider rate limit, reconnect) must not permanently fail an
  * otherwise-validated claim. Idempotent reads only — never sendTransaction.
- * Throws a descriptive error once all attempts are exhausted.
+ * Throws a descriptive error once all attempts are exhausted. An error that
+ * `isFinal` accepts is a real answer, not a blip: rethrown as is, at once.
  */
-async function rpcRetry(fn, label) {
+async function rpcRetry(fn, label, isFinal = () => false) {
   let lastErr;
   for (let attempt = 1; attempt <= RPC_RETRY_ATTEMPTS; attempt++) {
     try {
       return await fn();
     } catch (e) {
+      if (isFinal(e)) throw e;
       lastErr = e;
       if (attempt < RPC_RETRY_ATTEMPTS) await sleep(RPC_RETRY_DELAY_MS);
     }
@@ -105,7 +129,16 @@ export class Relayer {
     for (const rec of this.store.data.submissions) {
       if (!rec || typeof rec.id !== 'string' || typeof rec.nullifier !== 'string') continue;
       this.records.set(rec.id, rec);
-      if (!this.byNullifier.has(rec.nullifier)) this.byNullifier.set(rec.nullifier, rec.id);
+      // Ledgers from older versions have no openNonce: an interrupted or
+      // unresolved tx may still land at the nonce it was sent with.
+      if (rec.openNonce === undefined) {
+        rec.openNonce = rec.state === 'pending' || rec.state === 'unknown' ? (rec.nonce ?? null) : null;
+      }
+      // Records are oldest-first. The newest attempt owns the nullifier, unless
+      // an earlier one is live or mined — a stale failure must never hide it.
+      const bound = this.records.get(this.byNullifier.get(rec.nullifier));
+      const holds = (r) => r.state === 'queued' || r.state === 'pending' || r.state === 'mined';
+      if (!bound || holds(rec) || !holds(bound)) this.byNullifier.set(rec.nullifier, rec.id);
     }
     // Lifetime gas accounting: a running total persisted in the store, so
     // pruning terminal records or restarting never loses spent-gas history.
@@ -136,17 +169,28 @@ export class Relayer {
   /** Boot recovery: re-queue unfinished work; resolve interrupted pending txs. */
   start() {
     if (this.config.dryRun) return;
+    const interrupted = [];
     for (const rec of this.records.values()) {
       if (rec.state === 'queued') {
         this.queue.push(rec.id);
       } else if (rec.state === 'pending') {
         if (rec.txHash) {
-          this.#recoverPending(rec);
+          interrupted.push(rec);
         } else {
           rec.state = 'queued';
           this.queue.push(rec.id);
         }
       }
+    }
+    // Recovery holds the queue: until an interrupted tx is back in the mempool
+    // the node could hand its nonce to the next claim.
+    if (interrupted.length > 0) {
+      this.busy = true;
+      void (async () => {
+        for (const rec of interrupted) await this.#recoverPending(rec);
+        this.busy = false;
+        this.#kick();
+      })();
     }
     this.#kick();
     // The INITIAL balance refresh is awaited by server.js before it starts
@@ -157,6 +201,25 @@ export class Relayer {
 
   #recoverPending = async (rec) => {
     log('info', 'recovering pending tx from previous run', { id: rec.id, txHash: rec.txHash });
+    // The process may have died between saving the signed tx and sending it.
+    // Re-sending the identical tx is idempotent; do it only if the claim is
+    // still verifiably open, so it cannot burn gas on a revert.
+    if (rec.rawTx) {
+      try {
+        const [open, claimed] = await Promise.all([
+          this.#readAirdrop('isClaimWindowOpen'),
+          this.#readAirdrop('isClaimed', [rec.nullifier]),
+        ]);
+        if (open === true && claimed === false) {
+          await this.walletClient.sendRawTransaction({ serializedTransaction: rec.rawTx });
+        }
+      } catch (e) {
+        log('info', 're-send of interrupted tx not accepted (normal if it already landed)', {
+          id: rec.id,
+          error: oneLine(e.shortMessage ?? e.message),
+        });
+      }
+    }
     try {
       const receipt = await this.publicClient.waitForTransactionReceipt({
         hash: rec.txHash,
@@ -166,12 +229,21 @@ export class Relayer {
       this.#finalize(rec, receipt);
     } catch {
       rec.state = 'unknown';
+      rec.rawTx = null;
       rec.error =
         'relay restarted while the tx was pending and it never confirmed — it may still land; check the nullifier on-chain (isClaimed) before retrying';
       this.#save();
     }
-    this.#kick();
   };
+
+  #readAirdrop(functionName, args) {
+    return this.publicClient.readContract({
+      address: AIRDROP_ADDRESS,
+      abi: AIRDROP_VIEW_ABI,
+      functionName,
+      ...(args ? { args } : {}),
+    });
+  }
 
   async refreshBalance() {
     if (!this.account) return;
@@ -231,6 +303,7 @@ export class Relayer {
   /**
    * Simulate a claim: gas estimation IS the simulation (estimate reverts iff
    * the claim would revert on-chain). Free for the relay and the claimant.
+   * Throws if the RPC could not answer — that says nothing about the proof.
    * @returns {{ ok: true, calldata, gasEstimate: bigint, fees } | { ok: false, calldata, reason }}
    */
   async simulate(claim) {
@@ -245,7 +318,8 @@ export class Relayer {
       const gasEstimate = await this.publicClient.estimateGas(opts);
       return { ok: true, calldata, gasEstimate, fees };
     } catch (e) {
-      const reason = revertReason(e) ?? 'simulation failed (RPC error): ' + oneLine(e.shortMessage ?? e.message);
+      const reason = revertReason(e);
+      if (!reason) throw e;
       return { ok: false, calldata, reason };
     }
   }
@@ -263,18 +337,18 @@ export class Relayer {
    * (awaits separate the check from the enqueue). Without this guard both
    * records would be broadcast and the loser would revert on-chain,
    * burning relay gas. enqueue() is synchronous, so this check is atomic.
+   *
+   * A failed/unknown record is replaced. Its openNonce carries over, so the
+   * new attempt replaces any tx that could still land instead of joining it.
    */
   enqueue(claim, calldata, sim) {
-    const inFlightId = this.byNullifier.get(claim.nullifier);
-    if (inFlightId) {
-      const inFlight = this.records.get(inFlightId);
-      if (inFlight && (inFlight.state === 'queued' || inFlight.state === 'pending')) {
-        const err = new Error('nullifier already queued/pending');
-        err.code = 'DUPLICATE_IN_FLIGHT';
-        err.existingId = inFlight.id;
-        err.existingState = inFlight.state;
-        throw err;
-      }
+    const prev = this.findByNullifier(claim.nullifier);
+    if (prev && (prev.state === 'queued' || prev.state === 'pending')) {
+      const err = new Error('nullifier already queued/pending');
+      err.code = 'DUPLICATE_IN_FLIGHT';
+      err.existingId = prev.id;
+      err.existingState = prev.state;
+      throw err;
     }
     const rec = {
       id: randomUUID(),
@@ -288,6 +362,9 @@ export class Relayer {
       attempts: 0,
       txHash: null,
       nonce: null,
+      // Nonce at which a tx for this claim may still land; null if none can.
+      openNonce: prev?.openNonce ?? null,
+      rawTx: null, // signed tx, kept only while pending (crash recovery)
       blockNumber: null,
       gasUsed: null,
       effectiveGasPriceWei: null,
@@ -318,17 +395,6 @@ export class Relayer {
     return id ? this.records.get(id) : null;
   }
 
-  /** Remove dedup binding for a dead record so the same nullifier can be resubmitted. */
-  releaseNullifier(nullifier) {
-    const id = this.byNullifier.get(nullifier);
-    if (id) {
-      const rec = this.records.get(id);
-      if (rec && TERMINAL_STATES.has(rec.state) && rec.state !== 'mined') {
-        this.byNullifier.delete(nullifier);
-      }
-    }
-  }
-
   /**
    * Point a dead (failed/unknown) record at its replacement so claimants
    * polling the ORIGINAL statusUrl learn the claim moved to a new submission
@@ -353,6 +419,7 @@ export class Relayer {
         const rec = this.records.get(id);
         if (rec && !TERMINAL_STATES.has(rec.state)) {
           rec.state = 'failed';
+          rec.rawTx = null;
           rec.error = 'internal relay error: ' + oneLine(e.message);
           this.#save();
         }
@@ -368,40 +435,49 @@ export class Relayer {
     const rec = this.records.get(id);
     if (!rec || rec.state !== 'queued') return;
 
-    // Re-check chain state after any queue wait.
-    try {
-      const open = await this.publicClient.readContract({
-        address: AIRDROP_ADDRESS,
-        abi: AIRDROP_VIEW_ABI,
-        functionName: 'isClaimWindowOpen',
-      });
-      if (open === false) {
-        rec.state = 'failed';
-        rec.error = 'claim window closed (deadline passed or cap reached)';
-        this.#save();
-        return;
+    // If an earlier attempt's tx may still land, find out whether its nonce is
+    // spent. Unspent: reuse it, so the two txs exclude each other. Spent: that
+    // tx is settled, and the isClaimed read below — which MUST come after this
+    // one — tells whether it was the claim.
+    let nonce = null;
+    if (rec.openNonce != null) {
+      let mined;
+      try {
+        mined = await rpcRetry(
+          () => this.publicClient.getTransactionCount({ address: this.account.address, blockTag: 'latest' }),
+          'nonce lookup',
+        );
+      } catch (e) {
+        return this.#failTransient(rec, e, 'nonce lookup');
       }
-    } catch { /* RPC hiccup — proceed, gas estimation will catch real issues */ }
+      if (Number(mined) > Number(rec.openNonce)) rec.openNonce = null;
+      else nonce = Number(rec.openNonce);
+    }
+    const reusingNonce = nonce !== null;
 
+    // Re-check chain state after any queue wait. Every check from here to the
+    // broadcast must succeed: an RPC outage fails the claim via #failTransient
+    // and nothing is sent on unverified grounds.
+    let open, claimed;
     try {
-      const claimed = await this.publicClient.readContract({
-        address: AIRDROP_ADDRESS,
-        abi: AIRDROP_VIEW_ABI,
-        functionName: 'isClaimed',
-        args: [rec.nullifier],
-      });
-      if (claimed) {
-        rec.state = 'failed';
-        rec.error = 'nullifier has already been claimed on-chain';
-        this.#save();
-        return;
-      }
-    } catch { /* proceed — estimateGas/simulation re-checks */ }
+      open = await rpcRetry(() => this.#readAirdrop('isClaimWindowOpen'), 'claim window check');
+      claimed = await rpcRetry(() => this.#readAirdrop('isClaimed', [rec.nullifier]), 'nullifier check');
+    } catch (e) {
+      return this.#failTransient(rec, e, 'claim state check');
+    }
+    if (claimed) {
+      rec.state = 'failed';
+      rec.error = 'nullifier has already been claimed on-chain';
+      this.#save();
+      return;
+    }
+    if (!open) {
+      rec.state = 'failed';
+      rec.error = 'claim window closed (deadline passed or cap reached)';
+      this.#save();
+      return;
+    }
 
-    // Fees + gas + funds. Fee/balance/nonce reads are retried (rpcRetry); if
-    // the RPC is genuinely down the claim fails WITHOUT broadcasting via
-    // #failTransient — never an opaque "internal relay error" for what is a
-    // relay-side outage, and never a broadcast on unverified grounds.
     let fees0;
     try {
       fees0 = await this.#currentFees();
@@ -410,26 +486,25 @@ export class Relayer {
     }
     let gas;
     try {
-      const est = await this.publicClient.estimateGas({
-        account: this.account.address,
-        to: AIRDROP_ADDRESS,
-        data: rec.calldata,
-      });
+      const est = await rpcRetry(
+        () =>
+          this.publicClient.estimateGas({
+            account: this.account.address,
+            to: AIRDROP_ADDRESS,
+            data: rec.calldata,
+          }),
+        'claim simulation',
+        (e) => revertReason(e) !== null,
+      );
       gas = (est * 13n) / 10n;
     } catch (e) {
       const reason = revertReason(e);
-      if (reason) {
-        rec.state = 'failed';
-        rec.error = reason;
-        this.#save();
-        log('warn', 'claim rejected by simulation', { id: rec.id, reason });
-        return;
-      }
-      log('warn', 'gas estimation failed (non-revert) — using fallback gas limit', {
-        id: rec.id,
-        error: oneLine(e.message),
-      });
-      gas = GAS_FALLBACK;
+      if (!reason) return this.#failTransient(rec, e, 'claim simulation');
+      rec.state = 'failed';
+      rec.error = reason;
+      this.#save();
+      log('warn', 'claim rejected by simulation', { id: rec.id, reason });
+      return;
     }
     if (gas < GAS_MIN) gas = GAS_MIN;
     if (gas > GAS_MAX) gas = GAS_MAX;
@@ -454,56 +529,71 @@ export class Relayer {
       return;
     }
 
-    // Send + escalate. The nonce is fetched once, up front (same semantics as
-    // the previous in-loop attempt-0 fetch), and retried like every other
-    // read-only call.
-    let nonce;
-    try {
-      nonce = await rpcRetry(
-        () => this.publicClient.getTransactionCount(this.account.address, 'pending'),
-        'nonce lookup',
-      );
-    } catch (e) {
-      return this.#failTransient(rec, e, 'nonce lookup');
-    }
-    let fees = fees0;
-    for (let attempt = 0; attempt <= MAX_FEE_ESCALATIONS; attempt++) {
-      fees = this.#bumpFees(fees0, attempt);
-      let hash;
+    // Send + escalate. The nonce is fetched once: every attempt shares it.
+    if (nonce === null) {
       try {
-        hash = await this.walletClient.sendTransaction({
-          account: this.account,
-          to: AIRDROP_ADDRESS,
-          data: rec.calldata,
-          gas,
-          maxFeePerGas: fees.maxFeePerGas,
-          maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-          nonce,
-        });
+        nonce = Number(
+          await rpcRetry(
+            () => this.publicClient.getTransactionCount({ address: this.account.address, blockTag: 'pending' }),
+            'nonce lookup',
+          )
+        );
       } catch (e) {
-        if (attempt === 0) {
-          rec.state = 'failed';
-          rec.error = 'broadcast failed: ' + oneLine(e.shortMessage ?? e.message);
-          this.#save();
-          log('error', 'broadcast failed', { id: rec.id, error: oneLine(e.message) });
-          return;
-        }
-        log('warn', 'fee-bump replacement rejected — trying again', {
-          id: rec.id,
-          attempt,
-          error: oneLine(e.message),
-        });
-        continue;
+        return this.#failTransient(rec, e, 'nonce lookup');
       }
+    }
+    for (let attempt = 0; attempt <= MAX_FEE_ESCALATIONS; attempt++) {
+      const fees = this.#bumpFees(fees0, attempt);
+      const rawTx = await this.account.signTransaction({
+        type: 'eip1559',
+        chainId: CHAIN_ID,
+        to: AIRDROP_ADDRESS,
+        data: rec.calldata,
+        gas,
+        maxFeePerGas: fees.maxFeePerGas,
+        maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+        nonce,
+      });
+      const hash = keccak256(rawTx);
+      const before = { txHash: rec.txHash, rawTx: rec.rawTx, attempts: rec.attempts };
 
       rec.state = 'pending';
       rec.txHash = hash;
-      // MUST be a string: a bigint here would make every subsequent
-      // JSON.stringify of the store throw, silently disabling persistence
-      // (including the crash-safety flush of this very txHash).
-      rec.nonce = nonce.toString();
+      rec.rawTx = rawTx;
+      rec.nonce = String(nonce);
+      rec.openNonce = String(nonce);
       rec.attempts = attempt + 1;
-      this.#save(true); // txHash MUST be on disk before waiting for the receipt
+      this.#save(true); // MUST be on disk before the tx can reach the network
+
+      try {
+        await this.walletClient.sendRawTransaction({ serializedTransaction: rawTx });
+      } catch (e) {
+        const outcome = sendOutcome(e);
+        const error = oneLine(e.shortMessage ?? e.message);
+        if (outcome === 'rejected') {
+          Object.assign(rec, before); // this tx does not exist on the network
+          if (attempt === 0 && !reusingNonce) {
+            rec.state = 'failed';
+            rec.nonce = null;
+            rec.openNonce = null;
+            rec.error = 'broadcast failed: ' + error;
+            this.#save(true);
+            log('error', 'broadcast failed', { id: rec.id, error: oneLine(e.message) });
+            return;
+          }
+          this.#save(true);
+          log('warn', 'replacement tx rejected — trying again', { id: rec.id, attempt, error: oneLine(e.message) });
+          continue;
+        }
+        if (outcome === 'maybe') {
+          log('warn', 'broadcast outcome unclear — waiting for the tx as if it was sent', {
+            id: rec.id,
+            txHash: hash,
+            error,
+          });
+        }
+      }
+
       log('info', 'claim tx broadcast', {
         id: rec.id,
         txHash: hash,
@@ -524,15 +614,11 @@ export class Relayer {
         // tx may have landed instead. Check the chain before paying to bump.
         let claimedAnyway = false;
         try {
-          claimedAnyway = await this.publicClient.readContract({
-            address: AIRDROP_ADDRESS,
-            abi: AIRDROP_VIEW_ABI,
-            functionName: 'isClaimed',
-            args: [rec.nullifier],
-          });
+          claimedAnyway = await this.#readAirdrop('isClaimed', [rec.nullifier]);
         } catch { /* RPC hiccup — assume not claimed, keep escalating */ }
         if (claimedAnyway === true) {
           rec.state = 'unknown';
+          rec.rawTx = null;
           rec.error =
             'nullifier is now claimed on-chain, but which tx confirmed is ambiguous (same-nonce replacements raced, or the claim landed via another route) — look up this nonce on basescan';
           this.#save();
@@ -548,6 +634,7 @@ export class Relayer {
           continue;
         }
         rec.state = 'unknown';
+        rec.rawTx = null;
         rec.error =
           'tx not confirmed after fee escalations — it may still land; check the nullifier on-chain (isClaimed) before retrying';
         this.#save();
@@ -561,6 +648,7 @@ export class Relayer {
     // record stuck in 'pending' — recovery only runs at boot.
     if (!TERMINAL_STATES.has(rec.state)) {
       rec.state = 'unknown';
+      rec.rawTx = null;
       rec.error =
         'fee-bump replacements were rejected after the receipt wait — the original tx may still have landed; check the nullifier on-chain (isClaimed) before retrying';
       this.#save();
@@ -573,7 +661,7 @@ export class Relayer {
 
   /**
    * All RPC retries exhausted for a read-only pre-broadcast step: fail the
-   * claim WITHOUT broadcasting. No gas is spent, the nullifier stays
+   * claim WITHOUT broadcasting. No gas is spent, the claim stays
    * resubmittable, and the claimant gets an actionable message instead of an
    * opaque internal error.
    */
@@ -596,6 +684,8 @@ export class Relayer {
     rec.gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : null;
     rec.effectiveGasPriceWei = receipt.effectiveGasPrice ? receipt.effectiveGasPrice.toString() : null;
     rec.txHash = receipt.transactionHash;
+    rec.rawTx = null;
+    rec.openNonce = null; // the nonce is spent
     // Mined and reverted receipts both burn real gas — account for both and
     // advance the persisted lifetime total (survives pruning and restarts).
     this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);

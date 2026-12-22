@@ -49,6 +49,18 @@ function intEnv(env, name, def, { min = 1, max = Number.MAX_SAFE_INTEGER } = {})
   return n;
 }
 
+/**
+ * Strict boolean env var. An unrecognized value is fatal: DRY_RUN=true being
+ * silently read as "off" would broadcast real transactions.
+ */
+function boolEnv(env, name, def) {
+  const raw = (env[name] ?? '').trim().toLowerCase();
+  if (raw === '') return def;
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return true;
+  if (['0', 'false', 'no', 'off'].includes(raw)) return false;
+  throw new Error(`Invalid ${name}=${env[name]} (expected 1 or 0)`);
+}
+
 /** ETH-denominated env var → exact wei bigint (avoids float rounding). */
 function ethEnv(env, name, def, { min = 0n } = {}) {
   const raw = env[name];
@@ -66,7 +78,7 @@ function ethEnv(env, name, def, { min = 0n } = {}) {
 }
 
 export function loadConfig(env = process.env) {
-  const dryRun = (env.DRY_RUN ?? '0') === '1';
+  const dryRun = boolEnv(env, 'DRY_RUN', false);
 
   let account = null;
   let relayAddress = null;
@@ -104,11 +116,11 @@ export function loadConfig(env = process.env) {
     rpcUrl: env.BASE_RPC_URL || 'https://mainnet.base.org',
     host: env.HOST || '127.0.0.1',
     port: intEnv(env, 'PORT', 8080, { min: 1, max: 65535 }),
-    minRelayBalanceWei: ethEnv(env, 'MIN_RELAY_BALANCE_ETH', '0.02'),
+    minRelayBalanceWei: ethEnv(env, 'MIN_RELAY_BALANCE_ETH', '0.001'),
     maxQueue: intEnv(env, 'MAX_QUEUE', 64, { min: 1, max: 10_000 }),
     rateWindowMs: intEnv(env, 'RATE_WINDOW_MIN', 60, { min: 1, max: 60 * 24 * 30 }) * 60_000,
     rateMax: intEnv(env, 'RATE_MAX', 5, { min: 1, max: 10_000 }),
-    trustProxy: (env.TRUST_PROXY ?? '0') === '1',
+    trustProxy: boolEnv(env, 'TRUST_PROXY', false),
     donationConfirmations: intEnv(env, 'DONATION_CONFIRMATIONS', 8, { min: 1, max: 1000 }),
     donationScanFrom,
     dataDir: env.DATA_DIR || './data',

@@ -416,13 +416,13 @@ async function handleClaimPost(req, res) {
       return;
     }
     // failed/unknown → only allow a fresh attempt if the nullifier is unspent.
+    // The old record stays bound until enqueue() replaces it: it may carry the
+    // nonce of a tx that can still land, which the new attempt must reuse.
     let claimedOnChain;
     try {
       claimedOnChain = await readViewContract('isClaimed', [claim.nullifier]);
     } catch {
-      // Conservative: without a definitive on-chain answer we must NOT release
-      // this nullifier for resubmission — its earlier tx may still be in
-      // flight, and a double broadcast burns relay gas on an on-chain revert.
+      // Conservative: no resubmission without a definitive on-chain answer.
       throw httpError(
         503,
         'RPC temporarily unavailable — cannot verify nullifier state for resubmission; try again shortly'
@@ -438,7 +438,6 @@ async function handleClaimPost(req, res) {
       });
       return;
     }
-    relayer.releaseNullifier(claim.nullifier);
   }
 
   // On-chain pre-flight: window + nullifier. A transient RPC error here is
@@ -461,9 +460,9 @@ async function handleClaimPost(req, res) {
   }
 
   // Gas simulation — invalid proofs are rejected here, free of charge.
-  // simulate() only throws when fee estimation is exhausted (estimate +
-  // fallback both down after retries) — a relay-side RPC outage: answer 503
-  // like the pre-flight reads above instead of an opaque 500.
+  // simulate() returns ok:false only when the claim itself would fail; it
+  // throws on a relay-side RPC outage — answer 503 like the pre-flight reads
+  // above, never a 422 that blames a valid proof.
   let sim;
   try {
     sim = await relayer.simulate(claim);
@@ -569,9 +568,10 @@ ${config.dryRun
 <li>Generate a proof locally with the open-source CLI (never paste keys into websites):<br>
 <code>zkmist fetch && zkmist check 0xYourL1Address && zkmist prove</code></li>
 <li>Send the proof file to this relay:<br>
-<pre>curl -sS -X POST ${'${RELAY_URL}'}/api/claim \\
+<pre>PROOF=$(ls -t ~/.zkmist/proofs/zkmist_proof_*.json | head -n 1)
+curl -sS -X POST ${'${RELAY_URL}'}/api/claim \\
   -H 'Content-Type: application/json' \\
-  --data-binary @~/.zkmist/proofs/zkmist_proof_*.json</pre></li>
+  --data-binary @"$PROOF"</pre></li>
 <li>Poll the returned <code>statusUrl</code> until the claim is mined, then check
 <code>0x${'${RECIPIENT}'}</code> on <a href="https://basescan.org">basescan</a> for your 10,000 ZKM.</li>
 </ol>
@@ -757,7 +757,9 @@ const server = http.createServer(async (req, res) => {
     const statusOverride = e.status ?? 500;
     status = statusOverride;
     const payload = {
-      error: typeof e.message === 'string' ? e.message : 'internal error',
+      // Only deliberate httpError messages go to clients; anything else may
+      // embed internals (e.g. the RPC URL) and is logged, redacted, instead.
+      error: e.status ? e.message : 'internal error',
       ...(e.extra ?? {}),
     };
     if (statusOverride >= 500 && !e.quiet) {

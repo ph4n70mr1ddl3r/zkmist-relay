@@ -52,14 +52,14 @@ Claimant (local)                    This relay                          Base mai
 | Layer | Mechanism |
 |---|---|
 | Proof tampering | Impossible to redirect funds — public inputs are constrained by the circuit |
-| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`) |
+| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`), and nothing is broadcast while the chain can't be read (`503`) |
 | Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
 | Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
 | Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
 | Stuck txs | Same-nonce fee escalation (fees raised to 1.3×/1.6×/1.9× of the original, max 3 bumps); escalation stops early if the nullifier turns up claimed on-chain |
 | Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations` |
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
-| Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending) |
+| Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending). Resubmitting an `unknown` claim reuses its nonce, so only one of its txs can ever be mined |
 | Status RPC abuse | `/api/status` chain reads are TTL-cached (≈4–6s), so polling cannot amplify RPC load on the relay's transport |
 | Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted |
 
@@ -89,9 +89,10 @@ contracts are permissionless; relays are a convenience, never a requirement.
 ```shell
 # generate a proof locally with the open-source CLI first:
 #   zkmist fetch && zkmist check 0xYourL1Address && zkmist prove
+PROOF=$(ls -t ~/.zkmist/proofs/zkmist_proof_*.json | head -n 1)   # newest proof
 curl -sS -X POST https://YOUR_RELAY_HOST/api/claim \
   -H 'Content-Type: application/json' \
-  --data-binary @"$HOME/.zkmist/proofs"/zkmist_proof_*.json
+  --data-binary @"$PROOF"
 
 # → {"id":"…","state":"queued","statusUrl":"/api/claim/…"}
 curl -sS https://YOUR_RELAY_HOST/api/claim/<id>     # poll until state == mined
@@ -99,8 +100,8 @@ curl -sS https://YOUR_RELAY_HOST/api/claim/<id>     # poll until state == mined
 
 Responses: `202` queued · `200` duplicate/idempotent replay · `400` validation · `409` already
 claimed / window closed · `422` proof rejected by on-chain simulation ·
-`429` rate-limited or queue full · `503` relay out of gas (donate!) or RPC unavailable while
-checking a resubmission.
+`429` rate-limited or queue full · `503` relay out of gas (donate!) or RPC unavailable
+(says nothing about your proof — try again shortly).
 
 ### Donate (permissionless)
 
@@ -138,27 +139,28 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `RELAY_PRIVATE_KEY` | — | Relay gas wallet key (= donation address). Required unless `DRY_RUN=1` |
 | `BASE_RPC_URL` | `https://mainnet.base.org` | Base RPC. Prefer your own/private node |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | HTTP bind |
-| `MIN_RELAY_BALANCE_ETH` | `0.02` | Below this, new claims are refused with a donate hint |
+| `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint. This much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window) |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
-| `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed |
+| `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
 | `LOG_LEVEL` | `info` | `debug`…`error` |
 
 ### Operations runbook
 
-- **Fund it**: send Base ETH to the relay address. At ~0.05 gwei a claim costs
-  ≈ 0.00002 ETH; 0.02 ETH ≈ *hundreds* of claims. `GET /api/status → relay.balanceEth` /
+- **Fund it**: send Base ETH to the relay address. A claim uses ~404k gas: ≈ 0.000003 ETH
+  at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. Only the balance *above* `MIN_RELAY_BALANCE_ETH` is
+  spendable on new claims. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge.
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` states need
   the nullifier checked on-chain; `failed` with "out of gas" means: ask for donations.
-- **Interrupted txs**: on restart, the relay re-queues unfinished work and waits for receipts of
-  already-broadcast txs (60s), then marks them `unknown` — never double-sends a nullifier. Broadcast
-  tx hashes are flushed to disk synchronously at send time, so even a hard crash mid-broadcast is
-  recovered correctly.
+- **Interrupted txs**: each signed tx is flushed to disk *before* it is sent. On restart the relay
+  re-sends the identical tx if the claim is still open, waits for its receipt (60s) before touching
+  the rest of the queue, then marks it `unknown`. A resubmitted `unknown` claim reuses the old nonce
+  until that nonce is spent, so a claim is never mined twice.
 - **Sweep / rotate key**: the wallet is a plain EOA — `cast send` from it to move ETH (stop the
   relay first so nothing is mid-flight). ERC-20s mistakenly sent there must be swept manually
   (`cast send <token> "transfer(address,uint256)" …`).

@@ -1,0 +1,203 @@
+// End-to-end: the REAL server with a key (not DRY_RUN) and real viem clients,
+// against a fake Base node that rejects malformed params like a real one does.
+// Mocked clients accept any arguments, so only this catches wrong RPC calls.
+// Run: npm test
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { getFunctionSelector, isAddress, keccak256, parseTransaction, toHex } from 'viem';
+import { AIRDROP_ADDRESS, MERKLE_ROOT } from '../src/constants.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const word = (n) => toHex(n, { size: 32 });
+const VIEWS = {
+  [getFunctionSelector('merkleRoot()')]: () => MERKLE_ROOT,
+  [getFunctionSelector('isClaimWindowOpen()')]: () => word(1n),
+  [getFunctionSelector('totalClaims()')]: () => word(0n),
+  [getFunctionSelector('claimsRemaining()')]: () => word(1_000_000n),
+};
+const isClaimedSel = getFunctionSelector('isClaimed(bytes32)');
+
+const proofFor = (n) => ({
+  proofFormatVersion: 2,
+  proof: '0x' + 'ab'.repeat(1376),
+  nullifier: word(BigInt(n)),
+  recipient: '0x1111111111111111111111111111111111111111',
+  contractAddress: AIRDROP_ADDRESS,
+  chainId: 8453,
+});
+
+function startNode() {
+  const node = { down: new Set(), mined: new Map(), block: 100 };
+  const invalid = () => Object.assign(new Error('Invalid params'), { code: -32602 });
+  const need = (ok) => {
+    if (!ok) throw invalid();
+  };
+  const isTag = (t) => ['latest', 'pending'].includes(t) || /^0x[0-9a-f]+$/.test(t);
+  const block = () => ({
+    number: toHex(node.block), hash: word(BigInt(node.block)), baseFeePerGas: toHex(5_000_000n), transactions: [],
+  });
+  const methods = {
+    eth_chainId: () => toHex(8453),
+    eth_blockNumber: () => toHex(++node.block),
+    eth_getBlockByNumber: () => block(),
+    eth_maxPriorityFeePerGas: () => toHex(1_000_000n),
+    eth_getBalance: ([addr, tag]) => (need(isAddress(addr ?? '') && isTag(tag)), toHex(10n ** 17n)),
+    eth_getTransactionCount: ([addr, tag]) => (need(isAddress(addr ?? '') && isTag(tag)), toHex(node.mined.size)),
+    eth_estimateGas: ([tx]) => (need(isAddress(tx?.to ?? '')), toHex(404_000n)),
+    eth_call: ([tx]) => {
+      const sel = tx.data.slice(0, 10);
+      if (sel !== isClaimedSel) return VIEWS[sel]();
+      return word([...node.mined.values()].some((d) => d.includes(tx.data.slice(10))) ? 1n : 0n);
+    },
+    eth_sendRawTransaction: ([raw]) => {
+      const tx = parseTransaction(raw);
+      need(tx.chainId === 8453 && tx.to.toLowerCase() === AIRDROP_ADDRESS.toLowerCase());
+      need(tx.nonce === node.mined.size || (tx.nonce === undefined && node.mined.size === 0));
+      node.mined.set(keccak256(raw), tx.data);
+      return keccak256(raw);
+    },
+    eth_getTransactionReceipt: ([hash]) =>
+      node.mined.has(hash)
+        ? {
+            transactionHash: hash, status: '0x1', blockNumber: toHex(node.block), blockHash: word(1n),
+            gasUsed: toHex(404_000n), cumulativeGasUsed: toHex(404_000n), effectiveGasPrice: toHex(6_000_000n),
+            logs: [], transactionIndex: '0x0', type: '0x2', contractAddress: null,
+          }
+        : null,
+  };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const { method, params = [], id } = JSON.parse(body);
+      if (node.down.has(method)) {
+        res.writeHead(500);
+        return res.end('upstream down');
+      }
+      let out;
+      try {
+        out = { result: methods[method](params) };
+      } catch (e) {
+        out = { error: { code: e.code ?? -32601, message: e.message } };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, ...out }));
+    });
+  });
+  return new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve(Object.assign(node, { server, port: server.address().port })))
+  );
+}
+
+const freePort = () =>
+  new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+
+async function until(fn, what, ms = 15_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const v = await fn().catch(() => null);
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error('timeout: ' + what());
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test('live mode: claims are mined end to end; an outage is a 503 and never leaks the RPC key', { timeout: 60_000 }, async (t) => {
+  const node = await startNode();
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-live-'));
+  let log = '';
+  const proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
+    cwd: dataDir, // no .env here
+    env: {
+      PATH: process.env.PATH,
+      RELAY_PRIVATE_KEY: '0x' + '01'.repeat(32),
+      BASE_RPC_URL: `http://127.0.0.1:${node.port}/v3/SECRETKEY`,
+      PORT: String(port),
+      DATA_DIR: dataDir,
+    },
+  });
+  proc.stdout.on('data', (c) => (log += c));
+  proc.stderr.on('data', (c) => (log += c));
+  t.after(() => {
+    proc.kill('SIGKILL');
+    node.server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const url = (p) => `http://127.0.0.1:${port}${p}`;
+  const post = async (proof) => {
+    const res = await fetch(url('/api/claim'), { method: 'POST', body: JSON.stringify(proof) });
+    return { status: res.status, body: await res.json() };
+  };
+  await until(async () => (await fetch(url('/health'))).ok, () => 'server start\n' + log);
+
+  for (const n of [1, 2]) {
+    const { status, body } = await post(proofFor(n));
+    assert.equal(status, 202, JSON.stringify(body));
+    const final = await until(async () => {
+      const rec = await (await fetch(url(body.statusUrl))).json();
+      return ['mined', 'failed', 'unknown'].includes(rec.state) && rec;
+    }, () => 'claim to settle\n' + log);
+    assert.equal(final.state, 'mined', final.error);
+    assert.ok(node.mined.has(final.txHash));
+  }
+
+  node.down.add('eth_estimateGas');
+  const outage = await post(proofFor(3));
+  assert.equal(outage.status, 503, JSON.stringify(outage.body));
+  assert.equal(outage.body.hint, undefined, 'a valid proof must not be blamed');
+
+  node.down.add('eth_call');
+  await until(async () => (await fetch(url('/api/status'))).status === 503, () => 'status outage');
+  await until(async () => log.includes('airdrop state fetch failed'), () => 'outage log');
+  assert.ok(!log.includes('SECRETKEY'), 'RPC key leaked to the logs');
+  assert.equal(node.mined.size, 2);
+});
+
+test('a fatal startup error does not leak the RPC key', async () => {
+  const proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
+    cwd: os.tmpdir(),
+    env: { PATH: process.env.PATH, DRY_RUN: '1', BASE_RPC_URL: 'http://127.0.0.1:9/v3/SECRETKEY' },
+  });
+  let log = '';
+  proc.stdout.on('data', (c) => (log += c));
+  proc.stderr.on('data', (c) => (log += c));
+  assert.equal(await new Promise((r) => proc.on('close', r)), 1);
+  assert.ok(log.includes('fatal startup error'), log);
+  assert.ok(!log.includes('SECRETKEY'), log);
+});
+
+test('the documented claim command posts the newest proof file', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-home-'));
+  try {
+    const dir = path.join(home, '.zkmist/proofs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'zkmist_proof_1.json'), 'old');
+    fs.utimesSync(path.join(dir, 'zkmist_proof_1.json'), 1, 1);
+    fs.writeFileSync(path.join(dir, 'zkmist_proof_2.json'), 'new');
+    for (const file of ['README.md', 'src/server.js']) {
+      const text = fs.readFileSync(path.join(ROOT, file), 'utf8');
+      const proofLine = text.match(/PROOF=\$\(.*\)/)?.[0];
+      const dataArg = text.match(/--data-binary (@\S+?)(?=<|\s)/)?.[1];
+      const script = `${proofLine}\nprintf %s ${dataArg}`;
+      const arg = execFileSync('sh', ['-c', script], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
+      assert.equal(fs.readFileSync(arg.slice(1), 'utf8'), 'new', file);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

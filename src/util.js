@@ -35,15 +35,32 @@ export function log(level, msg, fields = undefined) {
 }
 
 /**
+ * RPC URLs commonly embed secrets (path API keys, query tokens, userinfo), and
+ * viem puts the full URL in its error messages. Keep only the origin.
+ */
+function redactUrls(s) {
+  return s.replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, (raw) => {
+    try {
+      const u = new URL(raw);
+      const bare = u.pathname === '/' && !u.search && !u.hash && !u.username && !u.password;
+      return bare ? raw : `${u.protocol}//${u.host}/<redacted>`;
+    } catch {
+      return '<redacted url>';
+    }
+  });
+}
+
+/**
  * One-line-safe error message (strip newlines/CRs from any embedded text).
  * Also strips JSON-RPC request bodies that viem embeds in HTTP errors
  * ("Request body: {…}"): those can carry claim calldata — proof bytes,
  * nullifier, recipient — which must never reach logs, especially for claims
- * that never broadcast (e.g. RPC-outage fatals). The useful parts of the
- * error (URL, Details, Version) survive.
+ * that never broadcast (e.g. RPC-outage fatals). URLs are reduced to their
+ * origin (see redactUrls). The useful parts of the error (host, Details,
+ * Version) survive.
  */
 export function oneLine(s) {
-  return String(s ?? '')
+  return redactUrls(String(s ?? ''))
     .replace(
       /Request body:[\s\S]*?(?=(?:\n|^)\s*(?:Details:|Version:|URL:|Request body:)|$)/g,
       'Request body: <stripped>',

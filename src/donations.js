@@ -14,6 +14,8 @@
 //   visible in block tx lists; such donations are reflected in the balance
 //   but not attributed in this ledger.
 
+import { oneLine } from './util.js';
+
 export class DonationTracker {
   // Guard for stop() racing an in-flight tick: without it, the finally in
   // start()'s tick re-arms the timer after stop() and polling silently
@@ -61,7 +63,7 @@ export class DonationTracker {
       try {
         await this.pollOnce();
       } catch (e) {
-        this.log('warn', 'donation scan failed', { error: e.shortMessage ?? e.message });
+        this.log('warn', 'donation scan failed', { error: oneLine(e.shortMessage ?? e.message) });
       } finally {
         if (this.#stopped) return; // stop() landed mid-tick — do NOT re-arm
         this.timer = setTimeout(tick, intervalMs);

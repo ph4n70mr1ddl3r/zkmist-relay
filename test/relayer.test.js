@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { keccak256, RpcRequestError } from 'viem';
 import { Relayer } from '../src/relayer.js';
 import { JsonStore } from '../src/store.js';
 
@@ -21,6 +22,16 @@ const CLAIM = {
   proofBytes: 1376,
   claimAmountWei: '10000000000000000000000',
 };
+
+/** Signer double: a distinct, deterministic "signed tx" per nonce + fee. */
+const ACCOUNT = {
+  address: '0x' + '33'.repeat(20),
+  async signTransaction({ nonce, maxFeePerGas }) {
+    return '0x' + (BigInt(nonce) * 1_000_000n + maxFeePerGas).toString(16).padStart(64, '0');
+  },
+};
+/** Hash of the first tx the mocks produce: nonce 5, max fee 20 wei. */
+const FIRST_HASH = keccak256(await ACCOUNT.signTransaction({ nonce: 5, maxFeePerGas: 20n }));
 
 /** Store double that records HOW it was asked to save (debounced vs flush). */
 function fakeStore() {
@@ -40,9 +51,11 @@ function fakeStore() {
 function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', claimedAfter = Infinity, receiptStatus = 'success' }) {
   const counts = { send: 0, claimed: 0 };
   const walletClient = {
-    async sendTransaction() {
+    async sendRawTransaction() {
       counts.send += 1;
-      if (sendFailsAfterFirst && counts.send > 1) throw new Error('nonce too low: already mined');
+      if (sendFailsAfterFirst && counts.send > 1) {
+        throw new RpcRequestError({ body: {}, url: 'http://rpc', error: { code: -32000, message: 'nonce too low' } });
+      }
       return '0xhash' + counts.send;
     },
   };
@@ -86,7 +99,7 @@ function makeRelayer(clients, store) {
   return new Relayer({
     publicClient: clients.publicClient,
     walletClient: clients.walletClient,
-    account: { address: '0x' + '33'.repeat(20) },
+    account: ACCOUNT,
     config: { dryRun: false, minRelayBalanceWei: 0n },
     store,
   });
@@ -183,7 +196,7 @@ function makeFlakyClients({ failBlockTimes = 0, failBalanceTimes = 0, failNonceT
     },
   };
   const walletClient = {
-    async sendTransaction() {
+    async sendRawTransaction() {
       counts.send += 1;
       return '0xhash' + counts.send;
     },
@@ -238,11 +251,11 @@ test('broadcast state (txHash) is flushed to disk synchronously, before the rece
   const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
   await until(() => rec.state === 'pending');
 
-  assert.equal(rec.txHash, '0xhash1');
+  assert.equal(rec.txHash, FIRST_HASH);
   assert.ok(store.modes.includes('flush'), 'expected a synchronous flush right after broadcast');
   const persisted = store.data.submissions.find((r) => r.id === rec.id);
   assert.equal(persisted.state, 'pending');
-  assert.equal(persisted.txHash, '0xhash1');
+  assert.equal(persisted.txHash, FIRST_HASH);
 });
 
 test('rejected fee-bump replacements never leave a claim stuck in pending', async () => {
@@ -341,13 +354,12 @@ test('race guard: a live (queued/pending) record blocks a second enqueue of the 
     'concurrent duplicate enqueue must be rejected while the first is queued/pending'
   );
 
-  // Terminal state + released nullifier → resubmission is allowed again.
+  // Terminal state → resubmission is allowed again.
   const relayer2 = makeRelayer(makeClients({ receiptMode: 'receipt' }), fakeStore());
   const r1 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
   await until(() => r1.state === 'mined');
-  relayer2.releaseNullifier(CLAIM.nullifier);
   const r2 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n }); // must not throw
-  assert.notEqual(r1.id, r2.id, 'resubmission after release creates a fresh record');
+  assert.notEqual(r1.id, r2.id, 'resubmission after a terminal state creates a fresh record');
 });
 
 test('markSuperseded points the old record at its replacement and persists the link', async () => {
@@ -356,7 +368,6 @@ test('markSuperseded points the old record at its replacement and persists the l
 
   const r1 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
   await until(() => r1.state === 'mined');
-  relayer.releaseNullifier(CLAIM.nullifier);
   const r2 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
   await until(() => r2.state === 'mined');
 
