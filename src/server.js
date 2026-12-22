@@ -86,6 +86,7 @@ async function bootChecks() {
       `ZKMAirdrop.merkleRoot mismatch on this RPC: got ${root}, expected ${MERKLE_ROOT} — refusing to start`
     );
   }
+  noteWindow(await readViewContract('isClaimWindowOpen'));
   log('info', 'boot checks passed', { chainId, merkleRoot: root });
 }
 
@@ -232,6 +233,17 @@ function readViewContract(functionName, args = undefined) {
   });
 }
 
+// Both ways the claim window closes (deadline, claim cap) are permanent, so one
+// sighting is enough. From then on the relay must not ask for donations: they
+// are irreversible and could no longer fund a claim.
+let windowClosed = false;
+function noteWindow(open) {
+  if (open === false) windowClosed = true;
+  return open;
+}
+const claimsEnded = () => windowClosed || BigInt(Math.floor(Date.now() / 1000)) >= CLAIM_DEADLINE_TS;
+const needsDonations = () => !claimsEnded() && relayer.needsDonations();
+
 // Cached airdrop chain-state (TTL ~6s) so polling /api/status stays cheap.
 // FAILURES are negative-cached for the same window, and concurrent misses
 // share a single in-flight fetch: during an RPC outage a poller burst
@@ -257,6 +269,7 @@ async function fetchAirdropState() {
       readViewContract('totalClaims'),
       readViewContract('claimsRemaining'),
     ]);
+    noteWindow(windowOpen);
     const data = {
       address: AIRDROP_ADDRESS,
       token: ZKM_TOKEN_ADDRESS,
@@ -295,35 +308,32 @@ async function airdropState() {
   return airdropFetch;
 }
 
-let feesCache = { at: 0, data: null };
-async function currentFeesPublic() {
-  const now = Date.now();
-  if (feesCache.data && now - feesCache.at < 6000) return feesCache.data;
-  try {
-    const f = await publicClient.estimateFeesPerGas({ type: 'eip1559' });
-    feesCache = { at: now, data: f };
-  } catch {
-    feesCache = { at: now, data: null };
-  }
-  return feesCache.data;
+/**
+ * Cache a never-rejecting fetch for ttlMs, counted from its COMPLETION (see
+ * fetchAirdropState). Concurrent misses share one upstream call.
+ */
+function cached(ttlMs, fetchValue) {
+  let at = 0;
+  let value;
+  let inFlight = null;
+  return async () => {
+    if (at !== 0 && Date.now() - at < ttlMs) return value;
+    inFlight ??= fetchValue().then((v) => {
+      value = v;
+      at = Date.now();
+      inFlight = null;
+      return v;
+    });
+    return inFlight;
+  };
 }
+
+const currentFeesPublic = cached(6000, () => publicClient.estimateFeesPerGas({ type: 'eip1559' }).catch(() => null));
 
 // RPC liveness probe, TTL-cached (~4s): /api/status is publicly pollable, so
 // an uncached getBlockNumber per request would let anyone amplify RPC load on
 // the very transport the relayer needs for simulations and broadcasts.
-let rpcHealthCache = { at: 0, healthy: true };
-async function checkRpcHealth() {
-  const now = Date.now();
-  if (now - rpcHealthCache.at < 4000) return rpcHealthCache.healthy;
-  let healthy = true;
-  try {
-    await publicClient.getBlockNumber();
-  } catch {
-    healthy = false;
-  }
-  rpcHealthCache = { at: now, healthy };
-  return healthy;
-}
+const checkRpcHealth = cached(4000, () => publicClient.getBlockNumber().then(() => true, () => false));
 
 // ── routes ─────────────────────────────────────────────────────────────────
 
@@ -347,8 +357,8 @@ async function handleStatus() {
       balanceEth: Number(formatEther(balance)),
       minBalanceWei: config.minRelayBalanceWei.toString(),
       minBalanceEth: Number(formatEther(config.minRelayBalanceWei)),
-      needsDonations: relayer.needsDonations(),
-      donateAt: config.relayAddress,
+      needsDonations: needsDonations(),
+      donateAt: claimsEnded() ? null : config.relayAddress,
       stats: relayer.stats(),
     },
     donations: {
@@ -391,7 +401,7 @@ async function acceptClaim(req, res) {
     throw err;
   }
   // Donation circuit-breaker: don't queue work we can't pay for.
-  if (!config.dryRun && relayer.needsDonations()) {
+  if (!config.dryRun && needsDonations()) {
     throw httpError(
       503,
       'relay is out of gas — submission refused to avoid wasting your time; please donate ETH to keep free claims running',
@@ -475,6 +485,7 @@ async function acceptClaim(req, res) {
       readViewContract('isClaimWindowOpen'),
       readViewContract('isClaimed', [claim.nullifier]),
     ]);
+    noteWindow(windowOpen);
   } catch {
     throw httpError(503, 'RPC temporarily unavailable — cannot verify claim state; try again shortly');
   }
@@ -566,7 +577,13 @@ async function acceptClaim(req, res) {
 
 // ── HTML landing (for humans) ──────────────────────────────────────────────
 
-function landingHtml() {
+function donateCardHtml() {
+  if (claimsEnded()) {
+    return `<div class="card"><h2>🏁 The airdrop has ended</h2>
+<p><strong>Please do not send donations.</strong> The claim window is closed for good, so ETH sent to this relay can no longer
+fund any claim — and it cannot be refunded.</p>
+<p>Donation ledger: <a href="/api/donors">/api/donors</a></p></div>`;
+  }
   const addr = config.relayAddress ?? 'DRY-RUN (no wallet configured)';
   const bal = relayer.balanceKnown ? formatEther(relayer.getBalanceWei()) : '?';
   const needs = !relayer.balanceKnown
@@ -574,6 +591,17 @@ function landingHtml() {
     : relayer.needsDonations()
       ? '⚠️ LOW — please donate'
       : '✅ funded';
+  return `<div class="card"><h2>💜 Donate gas (permissionless)</h2>
+<p>Send native ETH on Base directly to the relay wallet — it pays for every claim:</p>
+<p class="addr">${addr}</p>
+${config.dryRun
+  ? `<p class="muted"><strong>DRY_RUN</strong> — this instance has no wallet attached: claims are validated + simulated only, nothing is broadcast, and donations are not accepted here.</p>`
+  : `<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
+<a href="${BASESCAN_ADDR_URL}${config.relayAddress}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>`}
+<p class="muted">Native ETH only — ERC-20s sent here cannot pay gas. Donations are irreversible; send only what you can spare.</p></div>`;
+}
+
+function landingHtml() {
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZKMist Free Claim Relay</title>
@@ -590,16 +618,9 @@ function landingHtml() {
 the privacy-preserving airdrop on Base. Anyone with a valid proof can claim <strong>10,000 ZKM for free</strong>:
 this relay pays all gas. Funded entirely by voluntary ETH donations from the community.</p>
 
-<div class="card"><h2>💜 Donate gas (permissionless)</h2>
-<p>Send native ETH on Base directly to the relay wallet — it pays for every claim:</p>
-<p class="addr">${addr}</p>
-${config.dryRun
-  ? `<p class="muted"><strong>DRY_RUN</strong> — this instance has no wallet attached: claims are validated + simulated only, nothing is broadcast, and donations are not accepted here.</p>`
-  : `<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
-<a href="${BASESCAN_ADDR_URL}${config.relayAddress}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>`}
-<p class="muted">Native ETH only — ERC-20s sent here cannot pay gas. Donations are irreversible; send only what you can spare.</p></div>
+${donateCardHtml()}
 
-<div class="card"><h2>🪂 Claim for free</h2>
+<div class="card"><h2>🪂 Claim for free${claimsEnded() ? ' — closed' : ''}</h2>
 <ol>
 <li>Generate a proof locally with the open-source CLI (never paste keys into websites):<br>
 <code>zkmist fetch && zkmist check 0xYourL1Address && zkmist prove</code></li>
@@ -631,7 +652,11 @@ const server = http.createServer(async (req, res) => {
   let path = oneLine(req.url) || '/'; // raw fallback for logging when unparsable
   try {
     url = new URL(req.url ?? '/', 'http://localhost');
-    path = url.pathname.replace(/\/+$/, '') || '/';
+    // Trim trailing slashes by hand: /\/+$/ takes quadratic time on a long run
+    // of slashes in mid-path, enough to stall the server with a few requests.
+    let end = url.pathname.length;
+    while (end > 1 && url.pathname[end - 1] === '/') end--;
+    path = url.pathname.slice(0, end);
   } catch {
     /* malformed request target — handled below as 400, not a 500 */
   }
@@ -703,14 +728,17 @@ const server = http.createServer(async (req, res) => {
       if (path === '/api/donate') {
         const donations = tracker.totals();
         const balance = relayer.getBalanceWei();
+        const ended = claimsEnded();
+        const donationAddress = ended ? null : config.relayAddress;
         send(res, 200, {
           chain: { id: CHAIN_ID, name: CHAIN_NAME },
-          donationAddress: config.relayAddress,
-          donationUrl: config.relayAddress ? BASESCAN_ADDR_URL + config.relayAddress : null,
+          claimsEnded: ended,
+          donationAddress,
+          donationUrl: donationAddress ? BASESCAN_ADDR_URL + donationAddress : null,
           balanceWei: balance.toString(),
           balanceEth: Number(formatEther(balance)),
-          needsDonations: relayer.needsDonations(),
-          howTo: [
+          needsDonations: needsDonations(),
+          howTo: ended ? ['The airdrop has ended — please do not send donations; they can no longer fund any claim.'] : [
             'Send native ETH on Base to donationAddress — no permission needed.',
             'The relay wallet pays claim gas directly from its balance; your donation funds free claims.',
             'Direct transfers are listed in GET /api/donors with their tx hash. ETH sent by a smart-contract wallet or another contract counts toward the balance, but is not listed there.',
@@ -768,6 +796,7 @@ const server = http.createServer(async (req, res) => {
           createdAt: rec.createdAt,
           minedAt: rec.minedAt,
           error: rec.error,
+          ...(rec.note ? { note: rec.note } : {}),
           ...(rec.supersededBy
             ? {
                 supersededBy: rec.supersededBy,
@@ -852,14 +881,22 @@ main().catch((e) => {
 
 function shutdown(signal) {
   log('info', `${signal} received — shutting down gracefully`);
-  server.close(() => process.exit(0));
+  const saveAll = () => {
+    submissionsStore.flush();
+    donationsStore.flush();
+  };
+  // Requests still in flight can change the ledgers until the very end.
+  const exit = () => {
+    saveAll();
+    process.exit(0);
+  };
+  server.close(exit);
   tracker.stop();
-  submissionsStore.flush();
-  donationsStore.flush();
+  saveAll();
   // Deliberately NOT unref'd: this is the last-resort hard exit. If an
   // in-flight request keeps the event loop alive past server.close, the
   // process must still die instead of lingering until requestTimeout.
-  setTimeout(() => process.exit(0), 3000);
+  setTimeout(exit, 3000);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

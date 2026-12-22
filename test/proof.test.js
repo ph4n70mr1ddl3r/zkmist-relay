@@ -156,3 +156,12 @@ test('all validation errors are collected at once', () => {
   assert.equal(v.ok, false);
   assert.ok(v.errors.length >= 3);
 });
+
+test('objects in scalar fields are a validation error, not a crash', () => {
+  const deep = JSON.parse('['.repeat(30_000) + ']'.repeat(30_000));
+  for (const chainId of [{ toString: 1, valueOf: 1 }, deep, null]) {
+    const v = validateProofFile({ chainId, proofFormatVersion: chainId });
+    assert.equal(v.ok, false);
+    assert.ok(v.errors.join().length < 2_000);
+  }
+});

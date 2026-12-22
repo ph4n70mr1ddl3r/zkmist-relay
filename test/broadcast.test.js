@@ -501,3 +501,130 @@ test('resubmission: a receipt that lags behind the spent nonce is waited for, no
   assert.equal(chain.sent.length, sent);
   assert.equal(relayer.stats().gasSpentWei, GAS.toString());
 });
+
+// ── a moving fee market: a node with a base fee, a mempool and the +10% replacement rule ──
+
+function market({ config, onSend } = {}) {
+  const m = { base: 5_000_000n, nonce: 5, pool: new Map(), mined: new Map(), claimed: new Set(), open: true, paused: false };
+  const mine = () => {
+    for (let tx; !m.paused && (tx = m.pool.get(m.nonce)) && tx.maxFeePerGas >= m.base; m.nonce++) m.mined.set(tx.hash, tx);
+  };
+  Object.assign(m, setup({
+    config,
+    publicClient: {
+      estimateFeesPerGas: async () => ({ maxFeePerGas: (m.base * 12n) / 10n + 1_000_000n, maxPriorityFeePerGas: 1_000_000n }),
+      readContract: async ({ functionName, args }) =>
+        functionName === 'isClaimWindowOpen' ? m.open : m.claimed.has(args[0]),
+      getTransactionCount: async ({ blockTag }) => {
+        mine();
+        let n = m.nonce;
+        if (blockTag === 'pending') while (m.pool.has(n)) n++;
+        return n;
+      },
+      getTransactionReceipt: async ({ hash }) => {
+        mine();
+        if (!m.mined.has(hash)) throw new TransactionReceiptNotFoundError({ hash });
+        return receipt(hash);
+      },
+    },
+    send: async (raw) => {
+      const tx = { ...parseTransaction(raw), hash: keccak256(raw) };
+      const old = m.pool.get(tx.nonce);
+      if (tx.nonce < m.nonce) throw rpcError('nonce too low');
+      if (old && (tx.maxFeePerGas * 10n < old.maxFeePerGas * 11n || tx.maxPriorityFeePerGas * 10n < old.maxPriorityFeePerGas * 11n)) {
+        throw rpcError('replacement transaction underpriced');
+      }
+      m.pool.set(tx.nonce, tx);
+      onSend?.(m);
+    },
+  }));
+  m.add = (claim, data = '0xaa') => m.relayer.enqueue(claim, data, SIM);
+  return m;
+}
+
+test('fee bumps follow the network price, up to the cap', async () => {
+  const spike = (to) => (m) => m.chain.sent.length === 1 && (m.base = to);
+  const m = market({ config: { maxFeePerGasWei: 500_000_000n }, onSend: spike(25_000_000n) }); // 5× jump
+  const rec = await settled(m.add(CLAIM));
+  assert.equal(rec.state, 'mined', rec.error);
+  assert.equal(m.chain.sent.length, 2, 'the first bump already pays the new price');
+
+  const capped = market({ config: { maxFeePerGasWei: 20_000_000n }, onSend: spike(25_000_000n) });
+  assert.equal((await settled(capped.add(CLAIM))).state, 'unknown');
+  for (const raw of capped.chain.sent) assert.ok(parseTransaction(raw).maxFeePerGas <= 20_000_000n);
+});
+
+test('a stuck tx is re-priced before a later claim is sent behind it', async () => {
+  const m = market();
+  m.paused = true;
+  const a = m.add(CLAIM);
+  assert.equal((await settled(a)).state, 'unknown');
+  m.base = 100_000_000n;
+  m.paused = false;
+  const b = await settled(m.add(OTHER));
+  assert.equal(b.state, 'mined', b.error);
+  assert.equal(a.state, 'mined', a.error);
+  assert.deepEqual(nonces(m.chain), [5, 6]);
+});
+
+test('no claim is sent behind a tx that stays stuck; the stuck one keeps its unknown status', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  const b = await settled(m.add(OTHER));
+  assert.equal(b.state, 'failed');
+  assert.match(b.error, /NOT submitted/);
+  assert.equal(b.openNonce, null);
+  assert.deepEqual(nonces(m.chain), [5]);
+  assert.equal(a.state, 'unknown');
+  assert.equal(a.openNonce, '5');
+});
+
+test('a stuck claim that landed another way gives its nonce to the next claim', async () => {
+  const m = market();
+  m.paused = true;
+  await settled(m.add(CLAIM));
+  m.claimed.add(CLAIM.nullifier);
+  m.paused = false;
+  m.base = 20_000_000n; // the stuck tx still can't be mined
+  const b = await settled(m.add(OTHER, '0xbb'));
+  assert.equal(b.state, 'mined', b.error);
+  assert.deepEqual(nonces(m.chain), [5]);
+  assert.equal([...m.mined.values()][0].data, '0xbb');
+});
+
+test('taking over a nonce: if every tx is refused, the claim fails cleanly', async () => {
+  const m = market();
+  m.paused = true;
+  await settled(m.add(CLAIM));
+  m.claimed.add(CLAIM.nullifier);
+  m.pool.get(5).maxFeePerGas = 10n ** 12n; // impossible to outbid
+  const b = await settled(m.add(OTHER));
+  assert.equal(b.state, 'failed');
+  assert.match(b.error, /no gas was spent/);
+  assert.equal(b.openNonce, null);
+});
+
+test('no fee bump once the claim window has closed', async () => {
+  const m = market({ onSend: (x) => (x.open = false) });
+  m.paused = true;
+  const rec = await settled(m.add(CLAIM));
+  assert.equal(m.chain.sent.length, 1);
+  assert.equal(rec.state, 'unknown');
+  assert.match(rec.error, /window closed/);
+});
+
+test('resubmitted with another recipient, but the original tx lands: the real recipient is reported', async () => {
+  const m = market();
+  m.paused = true;
+  await settled(m.add(CLAIM));
+  const original = m.pool.get(5);
+  original.maxFeePerGas = 10n ** 12n; // replacements are refused
+  const again = m.add({ ...CLAIM, recipient: '0x' + '33'.repeat(20) });
+  m.paused = false;
+  await settled(again);
+  assert.equal(again.txHash, original.hash);
+  assert.equal(again.state, 'mined');
+  assert.equal(again.recipient, CLAIM.recipient);
+  assert.match(again.note, /0x3333/);
+});

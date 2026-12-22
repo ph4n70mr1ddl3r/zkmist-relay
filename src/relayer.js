@@ -12,7 +12,9 @@
 //   write fails, the tx is not sent.
 // - One claim never has live txs at two nonces (see openNonce), so at most
 //   one of its txs can ever be mined.
-// - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps).
+// - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps), which
+//   follows the current network price. A tx that is still stuck after that is
+//   re-priced before any later claim is sent behind it (see #unblock).
 // - Balance guard: the relay refuses to queue when donations run dry and
 //   flags itself as needing donations instead of silently failing.
 
@@ -76,6 +78,11 @@ function rpcReason(e) {
   const short = oneLine(e?.shortMessage ?? e?.message);
   const details = oneLine(e?.details).slice(0, 200);
   return details && !short.includes(details) ? `${short} (${details})` : short;
+}
+
+/** Fees as stored in a record (decimal strings) → bigints. */
+function parseFees(f) {
+  return f ? { maxFeePerGas: BigInt(f.maxFeePerGas), maxPriorityFeePerGas: BigInt(f.maxPriorityFeePerGas) } : null;
 }
 
 const TERMINAL_STATES = new Set(['mined', 'failed', 'unknown']);
@@ -440,6 +447,22 @@ export class Relayer {
     };
   }
 
+  /**
+   * Fees for the next tx at a nonce: the scheduled bump, but at least the
+   * current network price and enough over the tx it replaces for nodes to accept
+   * it (they want +10%). The caller limits them to the fee cap and the balance.
+   */
+  #nextFees(fees0, attempt, current, replaced) {
+    const bumped = this.#bumpFees(fees0, attempt);
+    const pick = (key) => {
+      let v = bumped[key];
+      if (current && current[key] > v) v = current[key];
+      if (replaced && (replaced[key] * 9n) / 8n + 1n > v) v = (replaced[key] * 9n) / 8n + 1n;
+      return v;
+    };
+    return { maxFeePerGas: pick('maxFeePerGas'), maxPriorityFeePerGas: pick('maxPriorityFeePerGas') };
+  }
+
   /** True if the network currently costs more than the operator agreed to pay. */
   feesTooHigh(fees) {
     return this.config.maxFeePerGasWei != null && fees.maxFeePerGas > this.config.maxFeePerGasWei;
@@ -511,6 +534,12 @@ export class Relayer {
       // Nonce at which a tx for this claim may still land; null if none can.
       openNonce: prev?.openNonce ?? null,
       txHashes: prev?.openNonce != null ? [...prev.txHashes] : [], // every tx that may land
+      openFees: prev?.openNonce != null ? (prev.openFees ?? null) : null, // fees of the last tx sent at openNonce
+      // Whom the carried-over txs pay: a resubmitted proof may name someone else.
+      txRecipients:
+        prev?.openNonce != null
+          ? { ...Object.fromEntries(prev.txHashes.map((h) => [h, prev.recipient])), ...prev.txRecipients }
+          : {},
       rawTx: null, // signed tx, kept only while pending (crash recovery)
       blockNumber: null,
       gasUsed: null,
@@ -523,7 +552,7 @@ export class Relayer {
     this.records.set(rec.id, rec);
     this.byNullifier.set(rec.nullifier, rec.id);
     this.queue.push(rec.id);
-    this.#save();
+    this.#save(true); // the claimant is about to be told it is queued
     this.#kick();
     log('info', 'claim queued', {
       id: rec.id,
@@ -594,6 +623,53 @@ export class Relayer {
     }
   }
 
+  /**
+   * A tx that never confirmed blocks every higher nonce, whatever those txs pay.
+   * Before a new claim is sent behind one, submit the stuck claim again at its
+   * own nonce and the current price. If that claim has landed another way, its
+   * tx could only revert, so the new claim takes over its nonce instead.
+   * Throws on RPC failure.
+   * @returns {Promise<{ blocked: boolean, takeOver?: { nonce: number, fees: object|null } }>}
+   */
+  async #unblock() {
+    for (;;) {
+      const stuck = [...this.records.values()].filter((r) => r.openNonce != null && this.#isUnresolved(r));
+      if (stuck.length === 0) return { blocked: false };
+      const mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
+      const next = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
+      // Lowest nonce first; if two claims share one, the newer tx is the live one.
+      const other = stuck
+        .filter((r) => Number(r.openNonce) >= mined && Number(r.openNonce) < next)
+        .reduce((a, r) => (a && Number(a.openNonce) < Number(r.openNonce) ? a : r), null);
+      if (!other) return { blocked: false };
+
+      const nonce = Number(other.openNonce);
+      if (await rpcRetry(() => this.#readAirdrop('isClaimed', [other.nullifier]), 'nullifier check')) {
+        // Claimed by its own tx (nonce spent by now) or by someone else's?
+        if ((await rpcRetry(() => this.#txCount('latest'), 'nonce lookup')) > nonce) continue;
+        log('info', 'taking over the nonce of a stuck tx whose claim already landed', { id: other.id, nonce });
+        return { blocked: false, takeOver: { nonce, fees: other.openFees ?? null } };
+      }
+
+      log('info', 're-pricing a stuck tx that blocks the queue', { id: other.id, nonce });
+      const { state, error, needsDonations } = other;
+      other.state = 'queued';
+      try {
+        await this.#process(other.id);
+      } catch (e) {
+        log('error', 're-pricing a stuck tx crashed', { id: other.id, error: oneLine(e.message) });
+        other.state = 'failed';
+      }
+      if (other.openNonce == null) continue; // settled — is anything else in the way?
+      if (other.state === 'failed') {
+        // Not re-sent, but its earlier tx may still land: keep saying so.
+        Object.assign(other, { state, error, needsDonations, rawTx: null });
+        this.#save();
+      }
+      return { blocked: true };
+    }
+  }
+
   async #process(id) {
     const rec = this.records.get(id);
     if (!rec || rec.state !== 'queued') return;
@@ -623,6 +699,28 @@ export class Relayer {
         if (receipt) this.#accountGas(rec, receipt); // the earlier tx reverted
         rec.openNonce = null;
         rec.txHashes = [];
+      }
+    }
+    let replaced = nonce !== null ? parseFees(rec.openFees) : null;
+
+    if (nonce === null) {
+      let way;
+      try {
+        way = await this.#unblock();
+      } catch (e) {
+        return this.#failTransient(rec, e, 'stuck tx check');
+      }
+      if (way.blocked) {
+        rec.state = 'failed';
+        rec.error =
+          'an earlier relay transaction is still stuck — this claim was NOT submitted and no gas was spent; please resubmit shortly';
+        this.#save();
+        log('warn', 'claim not submitted behind a stuck tx', { id: rec.id });
+        return;
+      }
+      if (way.takeOver) {
+        nonce = way.takeOver.nonce;
+        replaced = parseFees(way.takeOver.fees);
       }
     }
     const reusingNonce = nonce !== null;
@@ -716,6 +814,12 @@ export class Relayer {
     }
 
     // Send + escalate. The nonce is fetched once: every attempt shares it.
+    const affordable = (balance - RESERVE_WEI) / gas;
+    const limit = (v) => {
+      const cap = this.config.maxFeePerGasWei;
+      const max = cap != null && cap < affordable ? cap : affordable;
+      return v > max ? max : v;
+    };
     if (nonce === null) {
       try {
         nonce = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
@@ -724,7 +828,15 @@ export class Relayer {
       }
     }
     for (let attempt = 0; attempt <= MAX_FEE_ESCALATIONS; attempt++) {
-      const fees = this.#bumpFees(fees0, attempt);
+      // The price may have moved since the last attempt; if it can't be read,
+      // the scheduled bump still applies.
+      const current = attempt === 0 ? null : await this.#currentFees().catch(() => null);
+      const next = this.#nextFees(fees0, attempt, current, replaced);
+      const fees = {
+        maxFeePerGas: limit(next.maxFeePerGas),
+        maxPriorityFeePerGas: limit(next.maxPriorityFeePerGas),
+      };
+      replaced = fees;
       const rawTx = await this.account.signTransaction({
         type: 'eip1559',
         chainId: CHAIN_ID,
@@ -736,7 +848,13 @@ export class Relayer {
         nonce,
       });
       const hash = keccak256(rawTx);
-      const before = { txHash: rec.txHash, txHashes: rec.txHashes, rawTx: rec.rawTx, attempts: rec.attempts };
+      const before = {
+        txHash: rec.txHash,
+        txHashes: rec.txHashes,
+        rawTx: rec.rawTx,
+        attempts: rec.attempts,
+        openFees: rec.openFees,
+      };
       const { nonce: nonceBefore, openNonce: openNonceBefore } = rec;
 
       rec.state = 'pending';
@@ -745,6 +863,10 @@ export class Relayer {
       rec.rawTx = rawTx;
       rec.nonce = String(nonce);
       rec.openNonce = String(nonce);
+      rec.openFees = {
+        maxFeePerGas: fees.maxFeePerGas.toString(),
+        maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
+      };
       rec.attempts = attempt + 1;
       const onDisk = this.#save(true); // MUST be on disk before the tx can reach the network
 
@@ -804,14 +926,30 @@ export class Relayer {
         });
       }
 
+      if (rec.txHashes.length === 0) continue; // nothing of ours is out there — no receipt to wait for
       const receipt = await this.#waitForReceipt(rec);
       if (receipt) return this.#finalize(rec, receipt);
 
-      // Don't pay to bump a claim that landed via another route meanwhile.
-      const claimedAnyway = await this.#readAirdrop('isClaimed', [rec.nullifier]).catch(() => false);
+      // Don't pay to bump a claim that landed via another route meanwhile, or
+      // that can only revert because the window has closed.
+      const [claimedAnyway, stillOpen] = await Promise.all([
+        this.#readAirdrop('isClaimed', [rec.nullifier]).catch(() => false),
+        this.#readAirdrop('isClaimWindowOpen').catch(() => true),
+      ]);
       if (claimedAnyway === true) {
         return this.#markUnknown(rec, 'nullifier is now claimed on-chain, but the relay has no receipt for its own tx yet');
       }
+      if (stillOpen === false) {
+        return this.#markUnknown(rec, 'the claim window closed before the tx confirmed');
+      }
+    }
+    if (rec.txHashes.length === 0) {
+      rec.state = 'failed';
+      rec.nonce = null;
+      rec.openNonce = null;
+      rec.error = 'broadcast failed: the network refused the transaction — no gas was spent; please resubmit shortly';
+      this.#save(true);
+      return;
     }
     this.#markUnknown(rec, 'tx not confirmed after fee escalations');
   }
@@ -863,6 +1001,11 @@ export class Relayer {
       rec.state = 'mined';
       rec.minedAt = new Date().toISOString();
       rec.error = null;
+      const paid = rec.txRecipients?.[receipt.transactionHash];
+      if (paid && paid !== rec.recipient) {
+        rec.note = `an earlier submission of this claim was mined first, so the tokens went to its recipient ${paid}, not ${rec.recipient}`;
+        rec.recipient = paid;
+      }
       log('info', 'claim mined ✅ 10,000 ZKM minted', {
         id: rec.id,
         txHash: rec.txHash,

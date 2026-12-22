@@ -56,8 +56,8 @@ Claimant (local)                    This relay                          Base mai
 | Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
 | Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
 | Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
-| Stuck txs | Same-nonce fee escalation (fees raised to 1.3×/1.6×/1.9× of the original, max 3 bumps); escalation stops early if the nullifier turns up claimed on-chain |
-| Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations` |
+| Stuck txs | Same-nonce fee escalation (max 3 bumps: 1.3×/1.6×/1.9× of the original, or the current network price if that is higher, never above `MAX_FEE_GWEI`); it stops early if the nullifier turns up claimed on-chain or the claim window closes. A tx still stuck after that is re-priced before any later claim is sent, since it would block them all |
+| Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations`. Once the claim window has closed for good, the relay stops asking for donations |
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
 | Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending). Resubmitting an `unknown` claim reuses its nonce, so only one of its txs can ever be mined |
 | Status RPC abuse | `/api/status` chain reads are TTL-cached (≈4–6s), so polling cannot amplify RPC load on the relay's transport |

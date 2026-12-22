@@ -24,6 +24,7 @@ const VIEWS = {
   [getFunctionSelector('claimsRemaining()')]: () => word(1_000_000n),
 };
 const isClaimedSel = getFunctionSelector('isClaimed(bytes32)');
+const windowSel = getFunctionSelector('isClaimWindowOpen()');
 
 const proofFor = (n) => ({
   proofFormatVersion: 2,
@@ -54,6 +55,7 @@ function startNode() {
     eth_estimateGas: ([tx]) => (need(isAddress(tx?.to ?? '')), toHex(404_000n)),
     eth_call: ([tx]) => {
       const sel = tx.data.slice(0, 10);
+      if (sel === windowSel && node.closed) return word(0n);
       if (sel !== isClaimedSel) return VIEWS[sel]();
       return word([...node.mined.values()].some((d) => d.includes(tx.data.slice(10))) ? 1n : 0n);
     },
@@ -253,4 +255,91 @@ test('the documented claim command posts the newest proof file', () => {
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+/** Boot the real server in its own data dir; everything is cleaned up after the test. */
+async function boot(t, node, env = {}) {
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-boot-'));
+  const relay = { port, dataDir, log: '', url: (p) => `http://127.0.0.1:${port}${p}` };
+  relay.proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
+    cwd: dataDir,
+    env: {
+      PATH: process.env.PATH, RELAY_PRIVATE_KEY: '0x' + '01'.repeat(32), DATA_DIR: dataDir,
+      BASE_RPC_URL: `http://127.0.0.1:${node.port}`, PORT: String(port), ...env,
+    },
+  });
+  relay.exited = new Promise((r) => relay.proc.on('close', r));
+  relay.proc.stdout.on('data', (c) => (relay.log += c));
+  relay.proc.stderr.on('data', (c) => (relay.log += c));
+  t.after(async () => {
+    relay.proc.kill('SIGKILL');
+    await relay.exited;
+    node.server.closeAllConnections();
+    node.server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  await until(async () => (await fetch(relay.url('/health'))).ok, () => 'server start\n' + relay.log);
+  return relay;
+}
+
+test('a claim accepted during shutdown is on disk when the relay exits', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node);
+  let release;
+  const held = new Promise((r) => (release = r));
+  let simulating = false;
+  node.onCall = async (method) => {
+    if (method === 'eth_estimateGas') {
+      simulating = true;
+      await held;
+    } else if (simulating) await new Promise(() => {}); // the queue gets no further
+  };
+  const post = fetch(relay.url('/api/claim'), {
+    method: 'POST', headers: { connection: 'close' }, body: JSON.stringify(proofFor(7)),
+  });
+  await until(async () => simulating, () => 'simulation');
+  relay.proc.kill('SIGTERM');
+  await until(async () => relay.log.includes('shutting down'), () => 'shutdown');
+  release();
+  assert.equal((await post).status, 202);
+  await relay.exited;
+  const { submissions } = JSON.parse(fs.readFileSync(path.join(relay.dataDir, 'submissions.json'), 'utf8'));
+  assert.deepEqual(submissions.map((r) => [r.nullifier, r.state]), [[word(7n), 'queued']]);
+});
+
+test('once the claim window has closed, nothing asks for donations any more', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  node.closed = true;
+  const relay = await boot(t, node, { MIN_RELAY_BALANCE_ETH: '1' }); // balance is 0.1: "low"
+  const html = await (await fetch(relay.url('/'), { headers: { accept: 'text/html' } })).text();
+  assert.match(html, /do not send donations/);
+  assert.doesNotMatch(html, /please donate|Donate gas/);
+  const donate = await (await fetch(relay.url('/api/donate'))).json();
+  assert.deepEqual([donate.claimsEnded, donate.donationAddress, donate.needsDonations], [true, null, false]);
+  const { relay: status } = await (await fetch(relay.url('/api/status'))).json();
+  assert.deepEqual([status.needsDonations, status.donateAt], [false, null]);
+  const claim = await fetch(relay.url('/api/claim'), { method: 'POST', body: JSON.stringify(proofFor(1)) });
+  assert.equal(claim.status, 409, 'closed, not "out of gas — please donate"');
+});
+
+test('a burst of status requests shares one upstream read; slash-filled paths are cheap', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node, { DRY_RUN: '1' });
+  const calls = {};
+  node.onCall = async (method) => {
+    calls[method] = (calls[method] ?? 0) + 1;
+    await new Promise((r) => setTimeout(r, 100));
+  };
+  const burst = await Promise.all(Array.from({ length: 40 }, () => fetch(relay.url('/api/status')).then((r) => r.json())));
+  assert.ok(burst.every((s) => s.rpcHealthy && s.fees));
+  assert.equal(calls.eth_getBlockByNumber, 1);
+  assert.equal(calls.eth_maxPriorityFeePerGas, 1);
+
+  assert.equal((await fetch(relay.url('/health///'))).status, 200, 'trailing slashes are still ignored');
+  const started = Date.now();
+  const crafted = '/a' + '/'.repeat(15_000) + 'x';
+  const codes = await Promise.all(Array.from({ length: 40 }, () => fetch(relay.url(crafted)).then((r) => r.status)));
+  assert.ok(codes.every((c) => c === 404));
+  assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started}ms`); // was over 4s
 });

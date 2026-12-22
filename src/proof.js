@@ -23,7 +23,8 @@ const isPureHex = (s) => /^[0-9a-fA-F]*$/.test(s);
  * huge field (e.g. a 60KB `contractAddress`) must never be echoed verbatim.
  */
 const echo = (v, max = 48) => {
-  const s = typeof v === 'string' ? v : String(v);
+  // Never String() an object: JSON can shadow its toString, or nest too deep.
+  const s = v !== null && typeof v === 'object' ? (Array.isArray(v) ? '[array]' : '[object]') : String(v);
   return s.length > max ? `${s.slice(0, max)}… (+${s.length - max} more chars)` : s;
 };
 
