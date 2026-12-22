@@ -12,7 +12,7 @@ import http from 'node:http';
 import { createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
 import { base } from 'viem/chains';
 import { loadEnvFile, loadConfig } from './config.js';
-import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff, isProxyPeer, rateLimitKey } from './util.js';
+import { setLogLevel, log, oneLine, jsonSafe, httpError, errorResponse, clientIpFromXff, isProxyPeer, rateLimitKey } from './util.js';
 import { JsonStore } from './store.js';
 import { DonationTracker } from './donations.js';
 import { Relayer } from './relayer.js';
@@ -202,8 +202,15 @@ setInterval(() => {
   }
 }, 10 * 60_000).unref?.();
 
+let warnedUntrustedProxy = false;
+
 function requestIp(req) {
   const peer = req.socket.remoteAddress ?? 'unknown';
+  // Only a local peer hints at a proxy: anyone else can send the header at will.
+  if (!config.trustProxy && !warnedUntrustedProxy && req.headers['x-forwarded-for'] && isProxyPeer(peer)) {
+    warnedUntrustedProxy = true;
+    log('warn', 'requests seem to come through a reverse proxy, but TRUST_PROXY is off — all its clients share ONE rate limit; set TRUST_PROXY=1');
+  }
   if (config.trustProxy && isProxyPeer(peer)) {
     // XFF is honored ONLY when the request arrives from a loopback/private
     // peer (i.e. the actual reverse proxy) — a client with direct access
@@ -826,18 +833,12 @@ const server = http.createServer(async (req, res) => {
     send(res, 404, { error: 'not found' });
     status = 404;
   } catch (e) {
-    const statusOverride = e.status ?? 500;
-    status = statusOverride;
-    const payload = {
-      // Only deliberate httpError messages go to clients; anything else may
-      // embed internals (e.g. the RPC URL) and is logged, redacted, instead.
-      error: e.status ? e.message : 'internal error',
-      ...(e.extra ?? {}),
-    };
-    if (statusOverride >= 500 && !e.quiet) {
+    const failure = errorResponse(e); // hides internal errors; they are logged, redacted, instead
+    status = failure.status;
+    if (status >= 500 && !e.quiet) {
       log('error', 'request failed', { path, error: oneLine(e.message), stack: oneLine(e.stack) });
     }
-    send(res, statusOverride, payload);
+    send(res, status, failure.payload);
     if (e.destroyAfterResponse) {
       // The 413/408 response is out — now reclaim the socket from a client
       // that is still uploading (or stalling). 'close' fires after 'finish'

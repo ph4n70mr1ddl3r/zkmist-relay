@@ -15,7 +15,8 @@
 //   one of its txs can ever be mined.
 // - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps), which
 //   follows the current network price. A tx that is still stuck after that is
-//   re-priced before any later claim is sent behind it (see #unblock).
+//   re-priced before any later claim is sent behind it (see #unblock), or, if no
+//   claim comes in, whenever the queue is idle (see retryStuck).
 // - A mined claim is re-checked once it is a few blocks deep; if a reorg removed
 //   its tx, the claim is open again (see #confirmMined).
 // - Nonces belong to a wallet: after a key rotation, those of the old one are
@@ -47,6 +48,10 @@ const REORG_CONFIRM_MS = 60_000;
 // may keep failing that way before it is given up.
 const OUTAGE_PAUSE_MS = 5_000;
 const OUTAGE_GIVE_UP_MS = 6 * 60 * 60_000;
+// Idle retries of a stuck claim: pause after the first one, doubled up to the
+// maximum. Each retry may raise the fee, so they must not follow each other closely.
+const STUCK_RETRY_MS = 5 * 60_000;
+const STUCK_RETRY_MAX_MS = 60 * 60_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
 const RESERVE_WEI = parseEther('0.00005');
@@ -73,10 +78,13 @@ function revertReason(e) {
   return /revert|gas required exceeds allowance|out of gas|invalid opcode/i.test(s) ? 'simulation reverted: ' + oneLine(s).slice(0, 220) : null;
 }
 
+// The nonce is spent. Not a plain refusal: if a proxy on the way to the sequencer
+// sent the tx twice, it can be this very tx that spent it.
+const NONCE_SPENT = /nonce (is )?too low/i;
 // What nodes say when they refuse a tx for good.
 const REFUSALS = new RegExp(
   [
-    'nonce (is )?too (low|high)',
+    'nonce (is )?too high',
     'underpriced',
     'insufficient funds',
     'intrinsic gas',
@@ -98,6 +106,7 @@ const REFUSAL_CODES = new Set([-32700, -32600, -32601, -32602]);
 /**
  * Classify a sendRawTransaction error:
  *   'known'    — the node already has this exact tx; same as success
+ *   'spent'    — its nonce is used up, by this tx or by another one
  *   'rejected' — the node refused it for a known reason; it is not in the mempool
  *   'maybe'    — anything else; the tx may have been accepted. That includes
  *                error answers: Base nodes forward txs to the sequencer and pass
@@ -107,6 +116,7 @@ function sendOutcome(e) {
   for (let c = e, depth = 0; c && depth < 10; c = c.cause, depth++) {
     if (c.name !== 'RpcRequestError') continue;
     if (/already known|already imported|known transaction/i.test(c.details ?? '')) return 'known';
+    if (NONCE_SPENT.test(c.details ?? '')) return 'spent';
     return REFUSAL_CODES.has(c.code) || REFUSALS.test(c.details ?? '') ? 'rejected' : 'maybe';
   }
   return 'maybe';
@@ -177,6 +187,7 @@ export class Relayer {
    * @param {number} [opts.reorgConfirmMs] how long a mined claim's receipt must stay missing
    * @param {number} [opts.outagePauseMs] pause of the queue after an RPC outage hit a claim
    * @param {number} [opts.outageGiveUpMs] how long an outage may hold a claim before it fails
+   * @param {number} [opts.stuckRetryMs] pause after the first idle retry of a stuck claim
    */
   constructor({
     publicClient,
@@ -190,6 +201,7 @@ export class Relayer {
     reorgConfirmMs = REORG_CONFIRM_MS,
     outagePauseMs = OUTAGE_PAUSE_MS,
     outageGiveUpMs = OUTAGE_GIVE_UP_MS,
+    stuckRetryMs = STUCK_RETRY_MS,
   }) {
     this.publicClient = publicClient;
     this.walletClient = walletClient;
@@ -202,6 +214,8 @@ export class Relayer {
     this.reorgConfirmMs = reorgConfirmMs;
     this.outagePauseMs = outagePauseMs;
     this.outageGiveUpMs = outageGiveUpMs;
+    this.stuckRetryMs = stuckRetryMs;
+    this.stuckRetry = { at: 0, pause: stuckRetryMs }; // earliest next idle retry (see retryStuck)
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
     this.records = new Map();
@@ -296,7 +310,7 @@ export class Relayer {
     // The INITIAL balance refresh is awaited by server.js before it starts
     // listening, so the circuit breaker never sees a spurious zero balance.
     setInterval(() => void this.refreshBalance(), 15_000).unref?.();
-    setInterval(() => void this.reconcileAll(), RECONCILE_INTERVAL_MS).unref?.();
+    setInterval(() => void this.reconcileAll().then(() => this.retryStuck()), RECONCILE_INTERVAL_MS).unref?.();
     log('info', 'relayer started', { requeued: this.queue.length });
   }
 
@@ -406,6 +420,32 @@ export class Relayer {
       await this.#confirmMined();
     } finally {
       this.reconciling = false;
+    }
+  }
+
+  /**
+   * Submit stuck claims again while the queue is idle. Their tx may never have
+   * reached the network (outage or crash at the moment of sending), and with no
+   * later claim to trigger #unblock, nothing else would ever send it.
+   */
+  async retryStuck() {
+    if (this.busy) return; // not busy also means the queue is empty
+    if (![...this.records.values()].some((r) => this.#isStuck(r))) {
+      this.stuckRetry = { at: 0, pause: this.stuckRetryMs };
+      return;
+    }
+    if (Date.now() < this.stuckRetry.at) return;
+    this.busy = true; // new claims wait, as they would behind any other claim
+    try {
+      await this.#unblock();
+      const { pause } = this.stuckRetry;
+      this.stuckRetry = { at: Date.now() + pause, pause: Math.min(pause * 2, STUCK_RETRY_MAX_MS) };
+    } catch (e) {
+      // RPC outage: nothing was sent, so the next round may try again at once.
+      log('debug', 'retry of stuck claims postponed', { error: oneLine(e.shortMessage ?? e.message) });
+    } finally {
+      this.busy = false;
+      this.#kick();
     }
   }
 
@@ -1111,6 +1151,8 @@ export class Relayer {
         }
       }
 
+      if (outcome === 'spent') return this.#settleSpent(rec, before);
+
       if (outcome !== 'rejected' && outcome !== 'unsent') {
         log('info', 'claim tx broadcast', {
           id: rec.id,
@@ -1146,6 +1188,36 @@ export class Relayer {
       return;
     }
     this.#markUnknown(rec, 'tx not confirmed after fee escalations');
+  }
+
+  /**
+   * The network says the nonce of the tx just sent is spent. Either one of this
+   * claim's txs was mined, or another tx took the nonce and none of them can land.
+   */
+  async #settleSpent(rec, before) {
+    let receipt;
+    try {
+      receipt = await this.#receiptOfSpentNonce(rec);
+    } catch {
+      return this.#markUnknown(rec, 'the nonce of the tx is spent, but the RPC cannot tell by which tx');
+    }
+    if (receipt) return this.#finalize(rec, receipt);
+    if (before.txHashes.length > 0) {
+      // Earlier txs of this claim were accepted: leave the verdict to reconcile(), which checks once more.
+      return this.#markUnknown(rec, 'the nonce of the tx is spent, but no receipt of it can be found yet');
+    }
+    this.#noteSpent(rec.openNonce); // the node that handed it out lags behind
+    Object.assign(rec, before, {
+      state: 'failed',
+      rawTx: null,
+      nonce: null,
+      openNonce: null,
+      openFees: null,
+      txHashes: [],
+      error: 'broadcast failed: nonce too low (another relay transaction used it) — no gas was spent on this claim; please resubmit',
+    });
+    this.#save(true);
+    log('error', 'broadcast failed: nonce already spent by another tx', { id: rec.id });
   }
 
   /**

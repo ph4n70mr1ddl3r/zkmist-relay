@@ -58,6 +58,7 @@ function setup({ submissions = [], ...overrides } = {}) {
     receiptTimeoutMs: overrides.receiptTimeoutMs ?? 0, // default: look once, don't wait
     spentConfirmMs: 30,
     outagePauseMs: 5,
+    ...(overrides.stuckRetryMs !== undefined ? { stuckRetryMs: overrides.stuckRetryMs } : {}),
     ...(overrides.outageGiveUpMs !== undefined ? { outageGiveUpMs: overrides.outageGiveUpMs } : {}),
   });
   return { relayer, chain, store };
@@ -998,4 +999,129 @@ test('the queue limit holds at the moment a claim is added', () => {
   assert.throws(() => add(4), { code: 'QUEUE_FULL' });
   assert.equal(relayer.findByNullifier('0x' + '4'.repeat(64)), null, 'nothing is left behind');
   assert.throws(() => add(1), { code: 'DUPLICATE_IN_FLIGHT' }, 'a repeat is still recognized');
+});
+
+// ── "nonce too low" about our own tx, and stuck claims on an idle relay ──
+
+const TOO_LOW = 'nonce too low: next nonce 6, tx nonce 5';
+
+test('"nonce too low" because this very tx was just mined: the claim is mined, not failed', async () => {
+  let lookups = 0;
+  const { relayer, chain } = setup({
+    send: async () => {
+      throw rpcError(TOO_LOW);
+    },
+    publicClient: {
+      getTransactionReceipt: async ({ hash }) => {
+        if (++lookups > 1) return receipt(hash); // the receipt lags a little
+        throw new TransactionReceiptNotFoundError({ hash });
+      },
+    },
+  });
+  relayer.spentConfirmMs = 5_000;
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined', rec.error);
+  assert.equal(rec.txHash, keccak256(chain.sent[0]));
+  assert.equal(chain.sent.length, 1);
+  assert.equal(relayer.stats().gasSpentWei, String(404_000n * 10n));
+});
+
+test('"nonce too low" while receipts cannot be read: unknown, then settled once they can', async () => {
+  const { relayer, chain } = setup({
+    send: async () => {
+      throw rpcError(TOO_LOW);
+    },
+    publicClient: { getTransactionReceipt: async () => outage() },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'unknown');
+  assert.equal(rec.openNonce, '5');
+  relayer.publicClient.getTransactionReceipt = async ({ hash }) => receipt(hash);
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'mined', rec.error);
+  assert.equal(rec.txHash, keccak256(chain.sent[0]));
+});
+
+test('"nonce too low" for a fee bump never fails a claim whose earlier tx was accepted', async () => {
+  const { relayer, chain } = setup({
+    send: async (_raw, c) => {
+      if (c.sent.length > 1) throw rpcError(TOO_LOW);
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'unknown');
+  assert.equal(rec.openNonce, '5');
+  relayer.publicClient.getTransactionReceipt = async ({ hash }) => {
+    if (hash === keccak256(chain.sent[0])) return receipt(hash);
+    throw new TransactionReceiptNotFoundError({ hash });
+  };
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'mined', rec.error);
+});
+
+test('idle relay: a claim whose tx never reached the network is sent again, without a new claim', async () => {
+  let down = true;
+  const { relayer, chain } = setup({
+    send: async () => {
+      if (down) throw new HttpRequestError({ body: {}, url: 'http://rpc', status: 502 });
+    },
+    publicClient: {
+      getTransactionReceipt: async ({ hash }) => {
+        if (!down && hash === keccak256(chain.sent.at(-1))) return receipt(hash);
+        throw new TransactionReceiptNotFoundError({ hash });
+      },
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'unknown');
+  down = false;
+  await relayer.retryStuck();
+  assert.equal(rec.state, 'mined', rec.error);
+  assert.deepEqual(nonces(chain), [5], 'still at its own nonce');
+});
+
+test('idle retries pause after a fruitless try, but not after an outage, and never run beside a claim', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  const { estimateGas } = m.relayer.publicClient;
+  const before = m.chain.sent.length;
+
+  m.relayer.publicClient.estimateGas = async () => outage();
+  await m.relayer.retryStuck();
+  assert.equal(m.chain.sent.length, before, 'nothing is sent during an outage');
+  assert.equal(a.state, 'unknown');
+
+  m.relayer.publicClient.estimateGas = estimateGas;
+  await m.relayer.retryStuck();
+  const after = m.chain.sent.length;
+  assert.ok(after > before, 'the outage did not start a pause');
+  assert.equal(a.state, 'unknown');
+  await m.relayer.retryStuck();
+  assert.equal(m.chain.sent.length, after, 'pausing');
+
+  m.relayer.stuckRetry.at = 0;
+  m.paused = false;
+  const retry = m.relayer.retryStuck();
+  const b = m.add(OTHER, '0xbb'); // arrives during the retry: waits for its turn
+  assert.equal(b.state, 'queued');
+  await retry;
+  await settled(b);
+  await m.relayer.reconcileAll();
+  assert.deepEqual([a.state, b.state], ['mined', 'mined'], b.error);
+  assert.deepEqual(nonces(m.chain), [5, 6]);
+});
+
+test('idle retry sends nothing for a claim that landed another way or whose window closed', async () => {
+  for (const change of [(m) => m.claimed.add(CLAIM.nullifier), (m) => (m.open = false)]) {
+    const m = market();
+    m.paused = true;
+    const a = await settled(m.add(CLAIM));
+    const sent = m.chain.sent.length;
+    change(m);
+    await m.relayer.retryStuck();
+    assert.equal(m.chain.sent.length, sent);
+    assert.equal(a.state, 'unknown');
+    assert.equal(m.relayer.busy, false);
+  }
 });

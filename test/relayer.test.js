@@ -54,7 +54,7 @@ function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', cla
     async sendRawTransaction() {
       counts.send += 1;
       if (sendFailsAfterFirst && counts.send > 1) {
-        throw new RpcRequestError({ body: {}, url: 'http://rpc', error: { code: -32000, message: 'nonce too low' } });
+        throw new RpcRequestError({ body: {}, url: 'http://rpc', error: { code: -32000, message: 'replacement transaction underpriced' } });
       }
       return '0xhash' + counts.send;
     },
@@ -103,6 +103,7 @@ function makeRelayer(clients, store) {
     config: { dryRun: false, minRelayBalanceWei: 0n },
     store,
     receiptTimeoutMs: 0, // look once, don't wait
+    spentConfirmMs: 30,
   });
 }
 

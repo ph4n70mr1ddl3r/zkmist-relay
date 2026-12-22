@@ -3,7 +3,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clientIpFromXff, isProxyPeer, oneLine, rateLimitKey } from '../src/util.js';
+import { HttpRequestError } from 'viem';
+import { clientIpFromXff, errorResponse, httpError, isProxyPeer, oneLine, rateLimitKey } from '../src/util.js';
 
 test('oneLine strips viem JSON-RPC request bodies (may embed claim calldata)', () => {
   const msg = [
@@ -113,4 +114,16 @@ test('rateLimitKey: one key per IPv6 /64, however the address is written; IPv4 s
   assert.equal(rateLimitKey('203.0.113.7'), '203.0.113.7');
   assert.equal(rateLimitKey('::ffff:203.0.113.7'), '203.0.113.7');
   assert.equal(rateLimitKey('unknown'), 'unknown');
+});
+
+test('errorResponse: only httpError messages reach clients, never those of viem (they contain the RPC URL)', () => {
+  assert.deepEqual(errorResponse(httpError(429, 'slow down', { retryAfterSeconds: 60 })), {
+    status: 429,
+    payload: { error: 'slow down', retryAfterSeconds: 60 },
+  });
+  const leaky = new HttpRequestError({ body: {}, url: 'https://rpc.example/v3/SECRETKEY', status: 502 });
+  assert.equal(leaky.status, 502);
+  for (const e of [leaky, new Error('boom'), null]) {
+    assert.deepEqual(errorResponse(e), { status: 500, payload: { error: 'internal error' } });
+  }
 });

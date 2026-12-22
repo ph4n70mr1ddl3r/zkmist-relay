@@ -318,6 +318,27 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
     assert.deepEqual(statuses, [...Array(10).fill(503), 429]);
   });
 
+  await t.test('a proxy in front without TRUST_PROXY is pointed out once, without logging any IP', async () => {
+    const port6 = await freePort();
+    const dataDir6 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+    const relay6 = startRelay({ port: port6, rpcPort: rpcA.port, rateMax: 10, dataDir: dataDir6 });
+    t.after(() => {
+      relay6.proc.kill('SIGKILL');
+      fs.rmSync(dataDir6, { recursive: true, force: true });
+    });
+    let text = '';
+    relay6.proc.stdout.on('data', (c) => (text += c));
+    await waitHealthy(port6, 'relay6 did not start');
+    const post = (headers) =>
+      fetch(`http://127.0.0.1:${port6}/api/claim`, { method: 'POST', body: '{}', headers }).then((r) => r.text());
+    await post({});
+    assert.ok(!text.includes('TRUST_PROXY'), text);
+    for (const ip of ['203.0.113.7', '203.0.113.8']) await post({ 'X-Forwarded-For': ip });
+    await until(async () => text.includes('TRUST_PROXY is off'));
+    assert.equal(text.split('TRUST_PROXY is off').length, 2, 'only once');
+    assert.ok(!text.includes('203.0.113'), 'no IPs in the log');
+  });
+
   await t.test('port already in use → structured fatal-startup log + exit 1 (no raw crash)', async () => {
     const blocker = net.createServer();
     const busyPort = await new Promise((resolve) =>

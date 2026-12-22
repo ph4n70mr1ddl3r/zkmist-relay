@@ -137,9 +137,21 @@ export function isProxyPeer(remoteAddress) {
   return false;
 }
 
+/** An error whose status, message and extra fields are meant for the client. */
 export function httpError(status, message, extra = undefined) {
   const err = new Error(message);
   err.status = status;
+  err.expose = true;
   if (extra) err.extra = extra;
   return err;
+}
+
+/**
+ * Response for a failed request. Only httpError() messages go to clients. Having
+ * a status is not enough: viem's HTTP errors have one too, and their message
+ * contains the RPC URL with its key.
+ */
+export function errorResponse(e) {
+  if (e?.expose !== true) return { status: 500, payload: { error: 'internal error' } };
+  return { status: e.status, payload: { error: e.message, ...(e.extra ?? {}) } };
 }
