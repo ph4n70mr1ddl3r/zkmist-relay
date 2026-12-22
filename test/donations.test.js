@@ -4,6 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { TransactionReceiptNotFoundError } from 'viem';
 import { DonationTracker } from '../src/donations.js';
 
 const RELAY = '0x' + '44'.repeat(20);
@@ -196,4 +197,58 @@ test('an RPC error mid-scan keeps the progress made so far', async () => {
   );
   await assert.rejects(tracker.pollOnce(), /blip/);
   assert.equal(store.data.lastScanned, 108);
+});
+
+/** One donation mined in block 100, polled once; the test then changes `receipt` and the head. */
+async function pendingDonation(options) {
+  const store = fakeStore();
+  const ctx = { store, head: 100, receipt: async () => ({ status: 'success', blockNumber: 100n }) };
+  const chain = makeChain([{ blockNumber: 100, tx: { hash: '0xr', from: DONOR, to: RELAY, value: 5n } }], 100);
+  ctx.tracker = new DonationTracker({
+    publicClient: { ...chain, getBlockNumber: async () => BigInt(ctx.head), getTransactionReceipt: (a) => ctx.receipt(a) },
+    relayAddress: RELAY, store, confirmations: 8, scanFrom: null, log: noopLog, ...options,
+  });
+  await ctx.tracker.pollOnce();
+  assert.equal(store.data.donations.length, 1);
+  return ctx;
+}
+const gone = async ({ hash }) => {
+  throw new TransactionReceiptNotFoundError({ hash });
+};
+
+test('a donation removed by a reorg is never confirmed, and is dropped once it stays missing', async () => {
+  const ctx = await pendingDonation({ dropMissingMs: 30 });
+  ctx.head = 110;
+  ctx.receipt = gone;
+  await ctx.tracker.pollOnce();
+  assert.equal(ctx.store.data.donations[0].confirmed, false, 'one miss may be a lagging node');
+  await new Promise((r) => setTimeout(r, 40));
+  await ctx.tracker.pollOnce();
+  assert.deepEqual(ctx.tracker.totals(), { totalWei: 0n, count: 0 });
+});
+
+test('a missing receipt that comes back, or an RPC error, does not cost a donation', async () => {
+  const ctx = await pendingDonation({ dropMissingMs: 0 });
+  ctx.head = 110;
+  ctx.receipt = async () => {
+    throw new Error('rpc down');
+  };
+  await ctx.tracker.pollOnce();
+  assert.equal(ctx.store.data.donations[0].confirmed, false);
+  assert.equal(ctx.store.data.lastScanned, 110, 'the live scan goes on');
+  ctx.receipt = async () => ({ status: 'success', blockNumber: 100n });
+  await ctx.tracker.pollOnce();
+  assert.equal(ctx.store.data.donations[0].confirmed, true);
+});
+
+test('a donation a reorg moved to a later block is confirmed from that block', async () => {
+  const ctx = await pendingDonation();
+  ctx.receipt = async () => ({ status: 'success', blockNumber: 105n });
+  ctx.head = 110;
+  await ctx.tracker.pollOnce();
+  const [d] = ctx.store.data.donations;
+  assert.deepEqual([d.blockNumber, d.confirmed], [105, false]);
+  ctx.head = 113;
+  await ctx.tracker.pollOnce();
+  assert.equal(d.confirmed, true);
 });

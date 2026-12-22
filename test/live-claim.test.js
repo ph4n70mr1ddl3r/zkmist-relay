@@ -76,8 +76,9 @@ function startNode() {
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const { method, params = [], id } = JSON.parse(body);
+      await node.onCall?.(method);
       if (node.down.has(method)) {
         res.writeHead(500);
         return res.end('upstream down');
@@ -178,6 +179,46 @@ test('live mode: claims are mined end to end; an outage is a 503 and never leaks
   assert.ok(landing.includes('0.1 ETH'), 'the last known balance is still shown during an outage');
   assert.ok(!log.includes('SECRETKEY'), 'RPC key leaked to the logs');
   assert.equal(node.mined.size, 2);
+});
+
+test('a second copy on a busy port exits without re-sending the running copy\'s tx', async (t) => {
+  const node = await startNode();
+  const sends = [];
+  node.onCall = async (method) => {
+    if (method === 'eth_sendRawTransaction') sends.push(method);
+    if (method === 'eth_getBalance') await new Promise((r) => setTimeout(r, 300)); // ample time to misbehave
+  };
+  const busy = net.createServer();
+  await new Promise((r) => busy.listen(0, '127.0.0.1', r));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-second-'));
+  t.after(() => {
+    busy.close();
+    node.server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const ledger = JSON.stringify({
+    totalGasSpentWei: '0',
+    submissions: [{
+      id: 'a', state: 'pending', nullifier: word(1n), recipient: AIRDROP_ADDRESS, txHash: word(2n), txHashes: [word(2n)],
+      rawTx: '0x02aa', nonce: '0', openNonce: '0',
+    }],
+  });
+  const file = path.join(dataDir, 'submissions.json');
+  fs.writeFileSync(file, ledger);
+  const proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
+    cwd: dataDir,
+    env: {
+      PATH: process.env.PATH, RELAY_PRIVATE_KEY: '0x' + '01'.repeat(32), DATA_DIR: dataDir,
+      BASE_RPC_URL: `http://127.0.0.1:${node.port}`, PORT: String(busy.address().port),
+    },
+  });
+  let log = '';
+  proc.stdout.on('data', (c) => (log += c));
+  proc.stderr.on('data', (c) => (log += c));
+  assert.equal(await new Promise((r) => proc.on('close', r)), 1);
+  assert.ok(log.includes('EADDRINUSE'), log);
+  assert.equal(sends.length, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), ledger, 'ledger untouched');
 });
 
 test('a fatal startup error does not leak the RPC key', async () => {

@@ -78,13 +78,16 @@ export class JsonStore {
     this.#timer.unref?.();
   }
 
-  /** Synchronous atomic save: write → fsync → rename (→ best-effort dir fsync). */
+  /**
+   * Synchronous atomic save: write → fsync → rename (→ best-effort dir fsync).
+   * @returns {boolean} false if the data did NOT reach the disk
+   */
   saveNow() {
-    if (!this.#dirty && fs.existsSync(this.path)) return;
+    if (!this.#dirty && fs.existsSync(this.path)) return true;
     const dir = path.dirname(this.path);
-    fs.mkdirSync(dir, { recursive: true });
     const tmp = path.join(dir, `.${path.basename(this.path)}.${process.pid}.tmp`);
     try {
+      fs.mkdirSync(dir, { recursive: true });
       // The bytes must reach stable storage BEFORE the rename becomes visible,
       // so the crash-safety contract (a broadcast txHash survives) covers host
       // power loss, not just process crashes — a plain writeFileSync only
@@ -108,18 +111,20 @@ export class JsonStore {
           fs.closeSync(dfd);
         }
       } catch { /* directory fsync unavailable — best effort */ }
+      return true;
     } catch (e) {
       log('error', `store: failed to persist ${this.path}`, { error: e.message });
       try { fs.rmSync(tmp, { force: true }); } catch {}
+      return false; // still dirty — the next save retries
     }
   }
 
-  /** Flush any pending debounce (call on shutdown). */
+  /** Write any unsaved changes now. Returns false if they did NOT reach the disk. */
   flush() {
     if (this.#timer) {
       clearTimeout(this.#timer);
       this.#timer = null;
     }
-    if (this.#dirty) this.saveNow();
+    return this.#dirty ? this.saveNow() : true;
   }
 }

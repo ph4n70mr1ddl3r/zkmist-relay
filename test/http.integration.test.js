@@ -258,6 +258,42 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
     assert.equal(r3.status, 429);
   });
 
+  await t.test('requests the relay failed to serve do not use up the client\'s budget — up to a limit', async () => {
+    const rpcB = await startFakeRpc();
+    const port4 = await freePort();
+    const dataDir4 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+    const relay4 = startRelay({ port: port4, rpcPort: rpcB.port, rateMax: 1, dataDir: dataDir4 });
+    t.after(() => {
+      relay4.proc.kill('SIGKILL');
+      rpcB.server.close();
+      fs.rmSync(dataDir4, { recursive: true, force: true });
+    });
+    await waitHealthy(port4, 'relay4 did not start');
+    const post = async () => (await request(port4, 'POST', '/api/claim', VALID_PROOF)).status;
+    rpcB.state.failFastEthCall = true;
+    for (let i = 0; i < 3; i++) assert.equal(await post(), 503);
+    rpcB.state.failFastEthCall = false;
+    assert.equal(await post(), 200, 'the one allowed claim is still available after the outage');
+    assert.equal(await post(), 429);
+  });
+
+  await t.test('an outage is not a free pass to hammer the RPC', async () => {
+    const rpcC = await startFakeRpc();
+    const port5 = await freePort();
+    const dataDir5 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+    const relay5 = startRelay({ port: port5, rpcPort: rpcC.port, rateMax: 1, dataDir: dataDir5 });
+    t.after(() => {
+      relay5.proc.kill('SIGKILL');
+      rpcC.server.close();
+      fs.rmSync(dataDir5, { recursive: true, force: true });
+    });
+    await waitHealthy(port5, 'relay5 did not start');
+    rpcC.state.failFastEthCall = true;
+    const statuses = [];
+    for (let i = 0; i < 11; i++) statuses.push((await request(port5, 'POST', '/api/claim', VALID_PROOF)).status);
+    assert.deepEqual(statuses, [...Array(10).fill(503), 429]);
+  });
+
   await t.test('port already in use → structured fatal-startup log + exit 1 (no raw crash)', async () => {
     const blocker = net.createServer();
     const busyPort = await new Promise((resolve) =>

@@ -169,15 +169,29 @@ const rateBuckets = new Map();
 // able to exhaust that shared budget for everyone, so it is proportionally
 // larger (still bounded: rateMax * FALLBACK_RATE_MULTIPLIER per window).
 const FALLBACK_RATE_MULTIPLIER = 20;
-function rateLimited(key, budgetMultiplier = 1) {
+// Requests the relay itself failed to serve (outage, out of gas, full queue) are
+// given back to the client, but only this many times over its budget: during an
+// outage they must not become a free way to hammer the RPC.
+const RELAY_FAULT_MULTIPLIER = 10;
+
+/** Count a request. Returns its bucket, or null if the client is over budget. */
+function takeRateSlot(key, budgetMultiplier = 1) {
   const now = Date.now();
-  const b = rateBuckets.get(key);
+  let b = rateBuckets.get(key);
   if (!b || now - b.start > config.rateWindowMs) {
-    rateBuckets.set(key, { start: now, count: 1 });
-    return false;
+    b = { start: now, count: 0, faults: 0 };
+    rateBuckets.set(key, b);
   }
+  const budget = config.rateMax * budgetMultiplier;
+  if (b.count >= budget || b.faults >= budget * RELAY_FAULT_MULTIPLIER) return null;
   b.count += 1;
-  return b.count > config.rateMax * budgetMultiplier;
+  return b;
+}
+
+/** Give a slot back: the request failed because of the relay, not the client. */
+function refundRateSlot(bucket) {
+  bucket.count -= 1;
+  bucket.faults += 1;
 }
 setInterval(() => {
   const now = Date.now();
@@ -354,16 +368,27 @@ async function handleStatus() {
 
 async function handleClaimPost(req, res) {
   const { key: ip, shared: sharedBucket } = requestIp(req);
-  if (rateLimited(ip, sharedBucket ? FALLBACK_RATE_MULTIPLIER : 1)) {
+  const slot = takeRateSlot(ip, sharedBucket ? FALLBACK_RATE_MULTIPLIER : 1);
+  if (!slot) {
     throw httpError(429, 'rate limit exceeded — try again later (also consider running the zkmist CLI yourself and paying your own gas, or use another relay)');
   }
+  try {
+    await acceptClaim(req, res);
+  } catch (e) {
+    if (e?.relayFault || e?.status === 503) refundRateSlot(slot);
+    throw e;
+  }
+}
 
+async function acceptClaim(req, res) {
   // Cheap load-shedding BEFORE parsing the body or touching the RPC — a full
   // queue or an unfunded relay can't serve anyone, so say so immediately.
   if (relayer.queue.length >= config.maxQueue) {
-    throw httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, {
+    const err = httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, {
       retryAfterSeconds: 60,
     });
+    err.relayFault = true;
+    throw err;
   }
   // Donation circuit-breaker: don't queue work we can't pay for.
   if (!config.dryRun && relayer.needsDonations()) {
@@ -593,7 +618,7 @@ but it does learn your nullifier + recipient + timing. Use Tor/VPN if that matte
 <p><a href="/api/status">/api/status</a> — live claims remaining, relay balance, queue depth, gas spent.</p></div>
 
 <p class="muted">Unofficial community infrastructure. ZKMist contracts are immutable and unaudited — see the
-<a href="https://github.com/ph4n70mr1ddl3r/zkmist/blob/main/SECURITY.md">security notes</a>. Relays are replaceable:
+<a href="https://github.com/ph4n70mr1ddl3r/zkmist/blob/master/SECURITY.md">security notes</a>. Relays are replaceable:
 if this one is down, anyone can run their own from the same open code, or submit directly with <code>zkmist submit</code>.</p>
 </body></html>`;
 }
@@ -796,9 +821,7 @@ server.headersTimeout = 15_000;
 
 async function main() {
   await bootChecks();
-  relayer.start();
   await relayer.refreshBalance(); // populate the cache BEFORE accepting traffic (avoids spurious boot-time 503s)
-  tracker.start();
   await new Promise((resolve, reject) => {
     // Without an 'error' listener, a listen failure (EADDRINUSE, bad host…)
     // emits an unhandled 'error' event — a raw stack trace that bypasses
@@ -807,6 +830,10 @@ async function main() {
     server.once('error', reject);
     server.listen(config.port, config.host, resolve);
   });
+  // Only once the port is ours: a second copy started by mistake must exit
+  // without touching the chain or the ledgers of the running one.
+  relayer.start();
+  tracker.start();
   log('info', `relay listening`, { url: `http://${config.host}:${config.port}` });
   if (config.dryRun) {
     log('warn', 'DRY_RUN mode: claims are validated + simulated but never broadcast');

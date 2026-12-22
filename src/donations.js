@@ -14,12 +14,16 @@
 // - Internal transfers (smart-contract wallets, contracts pushing ETH) are not
 //   visible in block tx lists; such donations are reflected in the balance
 //   but not attributed in this ledger.
+// - A donation is confirmed only if its receipt still exists once it is deep
+//   enough. One that a reorg removed for good is dropped from the ledger.
 
 import { oneLine } from './util.js';
 
 const MAX_LIVE_BLOCKS_PER_TICK = 24;
 const MAX_BACKFILL_BLOCKS_PER_TICK = 48;
 const FETCH_CONCURRENCY = 4;
+const MAX_CONFIRMS_PER_TICK = 24;
+const DROP_MISSING_MS = 10 * 60_000;
 
 export class DonationTracker {
   // Guard for stop() racing an in-flight tick: without it, the finally in
@@ -34,9 +38,10 @@ export class DonationTracker {
    * @param {import('./store.js').JsonStore} opts.store  { donations: [] }
    * @param {number} opts.confirmations blocks before a donation is confirmed
    * @param {bigint|null} opts.scanFrom backfill from this block (null = live only)
+   * @param {number} [opts.dropMissingMs] how long a receipt must stay missing before its donation is dropped
    * @param {boolean} opts.dryRun true in DRY_RUN: the wallet is a throwaway, donations are "not accepted"
    */
-  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, dryRun = false, log: logFn }) {
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, dryRun = false, dropMissingMs = DROP_MISSING_MS, log: logFn }) {
     this.publicClient = publicClient;
     this.relayAddress = relayAddress;
     this.dryRun = dryRun;
@@ -45,6 +50,9 @@ export class DonationTracker {
     this.scanFrom = scanFrom;
     this.log = logFn;
     this.timer = null;
+    this.dropMissingMs = dropMissingMs;
+    /** @type {Map<string, number>} txHash -> when its receipt was first found missing */
+    this.missingSince = new Map();
     // Highest block fully processed for incoming-transfer detection. Restored
     // from the store so restarts resume where the previous run left off
     // instead of rescanning (and re-attributing) the same blocks.
@@ -99,15 +107,7 @@ export class DonationTracker {
     this.#planBackfill();
 
     // 1) confirm previously-seen donations
-    let changed = false;
-    for (const d of this.store.data.donations) {
-      if (!d.confirmed && head >= d.blockNumber + this.confirmations) {
-        d.confirmed = true;
-        changed = true;
-      }
-    }
-
-    if (changed) this.store.scheduleSave();
+    await this.#confirm(head);
 
     // 2) new blocks, then any backfill (both capped per tick to spare the RPC)
     await this.#scan(this.lastScanned + 1n, head, MAX_LIVE_BLOCKS_PER_TICK, (upTo) => {
@@ -121,6 +121,54 @@ export class DonationTracker {
       });
       if (job.next > job.to) this.log('info', 'donation backfill complete', { from: job.from, to: job.to });
     }
+  }
+
+  /** Confirm donations that are deep enough and still on the chain. */
+  async #confirm(head) {
+    const due = this.store.data.donations.filter((d) => !d.confirmed && head >= d.blockNumber + this.confirmations);
+    for (const d of due.slice(0, MAX_CONFIRMS_PER_TICK)) {
+      let receipt;
+      try {
+        receipt = await this.publicClient.getTransactionReceipt({ hash: d.txHash });
+      } catch (e) {
+        if (e?.name !== 'TransactionReceiptNotFoundError') {
+          this.log('debug', 'donation confirmation postponed', { error: oneLine(e.shortMessage ?? e.message) });
+          return; // the RPC failed to answer — ask again next tick
+        }
+        // Reorged out, or just a lagging node: only a lasting absence counts.
+        if (!this.missingSince.has(d.txHash)) this.missingSince.set(d.txHash, Date.now());
+        if (Date.now() - this.missingSince.get(d.txHash) >= this.dropMissingMs) this.#drop(d);
+        continue;
+      }
+      this.missingSince.delete(d.txHash);
+      if (receipt.status !== 'success') {
+        this.#drop(d);
+        continue;
+      }
+      const minedIn = Number(receipt.blockNumber ?? d.blockNumber);
+      if (minedIn === d.blockNumber) {
+        d.confirmed = true;
+      } else {
+        // A reorg moved it to another block: count confirmations from there.
+        this.#remove(d);
+        d.blockNumber = minedIn;
+        this.#insert(d);
+      }
+      this.store.scheduleSave();
+    }
+  }
+
+  #remove(d) {
+    const all = this.store.data.donations;
+    all.splice(all.indexOf(d), 1);
+  }
+
+  #drop(d) {
+    this.#remove(d);
+    this.missingSince.delete(d.txHash);
+    this.seenTxHashes.delete(d.txHash);
+    this.store.scheduleSave();
+    this.log('warn', 'donation dropped — its tx is no longer on the chain', { txHash: d.txHash, blockNumber: d.blockNumber });
   }
 
   /** Start a backfill if DONATION_SCAN_FROM asks for one that hasn't been started. */
@@ -174,13 +222,17 @@ export class DonationTracker {
   }
 
   /** Insert in block order: a backfill finds old donations after new ones. */
-  #record(d) {
-    if (this.seenTxHashes.has(d.txHash)) return;
-    this.seenTxHashes.add(d.txHash);
+  #insert(d) {
     const all = this.store.data.donations;
     let i = all.length;
     while (i > 0 && all[i - 1].blockNumber > d.blockNumber) i--;
     all.splice(i, 0, d);
+  }
+
+  #record(d) {
+    if (this.seenTxHashes.has(d.txHash)) return;
+    this.seenTxHashes.add(d.txHash);
+    this.#insert(d);
     this.log('info', 'donation received', {
       from: d.from,
       valueEth: Number(d.valueWei) / 1e18,

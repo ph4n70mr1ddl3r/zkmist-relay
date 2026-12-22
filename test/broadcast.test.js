@@ -428,3 +428,76 @@ test('over 1000 records: live and unresolved ones all reach disk, old settled on
   assert.equal(states.queued.length, 1001);
   assert.equal(states.failed, undefined);
 });
+
+test('a ledger that cannot be written stops the broadcast', async () => {
+  const { relayer, chain, store } = setup();
+  store.flush = () => false;
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'failed');
+  assert.ok(rec.error.includes('NOT submitted'), rec.error);
+  assert.equal(chain.sent.length, 0);
+  assert.deepEqual([rec.txHash, rec.txHashes, rec.nonce, rec.openNonce, rec.rawTx], [null, [], null, null, null]);
+});
+
+test('a ledger that breaks later stops fee bumps, but never forgets the tx already sent', async () => {
+  const { relayer, chain, store } = setup({
+    send: async () => {
+      store.flush = () => false;
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  const hash = keccak256(chain.sent[0]);
+  assert.equal(chain.sent.length, 1);
+  assert.equal(rec.state, 'unknown');
+  assert.deepEqual([rec.txHash, rec.txHashes, rec.openNonce], [hash, [hash], '5']);
+
+  const again = await settled(relayer.enqueue(CLAIM, '0xdead', SIM)); // still broken
+  assert.equal(again.state, 'failed');
+  assert.deepEqual([again.txHashes, again.openNonce], [[hash], '5'], 'the open tx carries over');
+  assert.equal(chain.sent.length, 1);
+});
+
+test('a node lagging behind our own mined tx cannot hand out a spent nonce', async () => {
+  const { relayer, chain } = setup({
+    publicClient: {
+      getTransactionCount: async () => 5, // never catches up
+      getTransactionReceipt: async ({ hash }) => receipt(hash),
+    },
+  });
+  const recs = [relayer.enqueue(CLAIM, '0xdead', SIM), relayer.enqueue(OTHER, '0xdead', SIM)];
+  for (const rec of recs) assert.equal((await settled(rec)).state, 'mined');
+  assert.deepEqual(nonces(chain), [5, 6]);
+});
+
+test('a refused broadcast tells the claimant why', async () => {
+  const { relayer } = setup({
+    send: async () => {
+      throw rpcError('nonce too low');
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.ok(rec.error.includes('nonce too low'), rec.error);
+});
+
+test('resubmission: a receipt that lags behind the spent nonce is waited for, not given up on', async () => {
+  let hash;
+  let lookups = 0;
+  const { relayer, chain } = setup({
+    publicClient: {
+      getTransactionReceipt: async (a) => {
+        if (chain.latest === 6 && a.hash === hash && ++lookups > 1) return receipt(hash);
+        throw new TransactionReceiptNotFoundError(a);
+      },
+    },
+  });
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  const sent = chain.sent.length;
+  hash = keccak256(chain.sent[0]);
+  chain.latest = 6;
+  chain.claimed = true;
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined', rec.error);
+  assert.equal(rec.txHash, hash);
+  assert.equal(chain.sent.length, sent);
+  assert.equal(relayer.stats().gasSpentWei, GAS.toString());
+});

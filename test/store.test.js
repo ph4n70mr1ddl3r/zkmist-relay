@@ -71,6 +71,25 @@ test('saveNow leaves no temp files behind across repeated save cycles', () => {
   }
 });
 
+test('flush reports whether the data reached the disk, and a failed save is retried by the next one', () => {
+  const dir = tmpDir();
+  try {
+    const blocked = path.join(dir, 'data');
+    fs.writeFileSync(blocked, ''); // a file where the data dir should be: fails even for root
+    const store = new JsonStore(path.join(dir, 'store.json'), { submissions: [] });
+    store.path = path.join(blocked, 'store.json');
+    store.data.submissions.push({ id: 'x' });
+    store.scheduleSave();
+    assert.equal(store.flush(), false);
+    fs.rmSync(blocked);
+    assert.equal(store.flush(), true);
+    assert.equal(JSON.parse(fs.readFileSync(store.path, 'utf8')).submissions.length, 1);
+    assert.equal(store.flush(), true, 'nothing left to save');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('non-object top-level JSON (array) is treated as corrupt and moved aside', () => {
   const dir = tmpDir();
   const file = path.join(dir, 'store.json');

@@ -8,7 +8,8 @@
 //   rejected for free. If the chain can't be read, nothing is broadcast.
 // - Strictly sequential txs with explicit nonces => no nonce collisions.
 // - The signed tx and its hash are on disk BEFORE it is sent, so a timeout or
-//   crash mid-send never loses track of a tx that may have landed.
+//   crash mid-send never loses track of a tx that may have landed. If that
+//   write fails, the tx is not sent.
 // - One claim never has live txs at two nonces (see openNonce), so at most
 //   one of its txs can ever be mined.
 // - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps).
@@ -25,6 +26,9 @@ const RECEIPT_TIMEOUT_MS = 45_000;
 const RECEIPT_POLL_MS = 1_000;
 const RECONCILE_INTERVAL_MS = 30_000;
 const SPENT_CONFIRM_MS = 20_000;
+// How long our own mined nonce outranks the RPC's answer. Long enough for a
+// lagging node to catch up; bounded, so a reorg can't leave a nonce gap forever.
+const NONCE_FLOOR_MS = 60_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
 const RESERVE_WEI = parseEther('0.00005');
@@ -65,6 +69,13 @@ function sendOutcome(e) {
     return c.code === -32603 || c.code === -32005 ? 'maybe' : 'rejected';
   }
   return 'maybe';
+}
+
+/** Error text including the node's own reason, which viem keeps in `details`. */
+function rpcReason(e) {
+  const short = oneLine(e?.shortMessage ?? e?.message);
+  const details = oneLine(e?.details).slice(0, 200);
+  return details && !short.includes(details) ? `${short} (${details})` : short;
 }
 
 const TERMINAL_STATES = new Set(['mined', 'failed', 'unknown']);
@@ -139,6 +150,7 @@ export class Relayer {
     this.reconciling = false;
     /** @type {Map<string, number>} id -> when reconcile first saw its nonce spent */
     this.spentSeen = new Map();
+    this.nonceFloor = { nonce: 0, at: 0 }; // first nonce known to be unspent (see #noteSpent)
 
     if (!Array.isArray(this.store.data.submissions)) this.store.data.submissions = [];
     this.#load();
@@ -313,11 +325,7 @@ export class Relayer {
     try {
       let spent = false;
       if (rec.openNonce != null) {
-        const mined = await this.publicClient.getTransactionCount({
-          address: this.account.address,
-          blockTag: 'latest',
-        });
-        spent = Number(mined) > Number(rec.openNonce);
+        spent = (await this.#txCount('latest')) > Number(rec.openNonce);
       }
       const receipt = await this.#findReceipt(rec);
       const claimed = spent && !receipt ? await this.#readAirdrop('isClaimed', [rec.nullifier]) : null;
@@ -346,6 +354,22 @@ export class Relayer {
     } catch (e) {
       log('debug', 'reconcile postponed', { id: rec.id, error: oneLine(e.shortMessage ?? e.message) });
     }
+  }
+
+  /** A tx at this nonce was seen mined, so the next free one is higher. */
+  #noteSpent(nonce) {
+    const next = Number(nonce) + 1;
+    if (next >= this.nonceFloor.nonce) this.nonceFloor = { nonce: next, at: Date.now() };
+  }
+
+  /**
+   * Tx count of the relay wallet. Behind a load balancer the answering node may
+   * lag the one that reported our last receipt, so what we saw mined wins.
+   */
+  async #txCount(blockTag) {
+    const count = Number(await this.publicClient.getTransactionCount({ address: this.account.address, blockTag }));
+    const { nonce, at } = this.nonceFloor;
+    return Date.now() - at < NONCE_FLOOR_MS ? Math.max(count, nonce) : count;
   }
 
   #readAirdrop(functionName, args) {
@@ -555,6 +579,21 @@ export class Relayer {
       });
   }
 
+  /**
+   * The claim's open nonce is spent: by one of its own txs, or by another? Only
+   * a receipt that stays missing for a while proves the latter — the node asked
+   * for receipts may lag the one asked for the nonce. Throws on RPC failure.
+   */
+  async #receiptOfSpentNonce(rec) {
+    const deadline = Date.now() + this.spentConfirmMs;
+    for (;;) {
+      const receipt = await rpcRetry(() => this.#findReceipt(rec), 'receipt lookup');
+      const left = deadline - Date.now();
+      if (receipt || left <= 0) return receipt;
+      await sleep(Math.min(RECEIPT_POLL_MS, left));
+    }
+  }
+
   async #process(id) {
     const rec = this.records.get(id);
     if (!rec || rec.state !== 'queued') return;
@@ -567,19 +606,16 @@ export class Relayer {
     if (rec.openNonce != null) {
       let mined;
       try {
-        mined = await rpcRetry(
-          () => this.publicClient.getTransactionCount({ address: this.account.address, blockTag: 'latest' }),
-          'nonce lookup',
-        );
+        mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
       } catch (e) {
         return this.#failTransient(rec, e, 'nonce lookup');
       }
-      if (Number(mined) <= Number(rec.openNonce)) {
+      if (mined <= Number(rec.openNonce)) {
         nonce = Number(rec.openNonce);
       } else {
         let receipt;
         try {
-          receipt = await rpcRetry(() => this.#findReceipt(rec), 'receipt lookup');
+          receipt = await this.#receiptOfSpentNonce(rec);
         } catch (e) {
           return this.#failTransient(rec, e, 'receipt lookup');
         }
@@ -682,12 +718,7 @@ export class Relayer {
     // Send + escalate. The nonce is fetched once: every attempt shares it.
     if (nonce === null) {
       try {
-        nonce = Number(
-          await rpcRetry(
-            () => this.publicClient.getTransactionCount({ address: this.account.address, blockTag: 'pending' }),
-            'nonce lookup',
-          )
-        );
+        nonce = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
       } catch (e) {
         return this.#failTransient(rec, e, 'nonce lookup');
       }
@@ -706,6 +737,7 @@ export class Relayer {
       });
       const hash = keccak256(rawTx);
       const before = { txHash: rec.txHash, txHashes: rec.txHashes, rawTx: rec.rawTx, attempts: rec.attempts };
+      const { nonce: nonceBefore, openNonce: openNonceBefore } = rec;
 
       rec.state = 'pending';
       rec.txHash = hash;
@@ -714,14 +746,28 @@ export class Relayer {
       rec.nonce = String(nonce);
       rec.openNonce = String(nonce);
       rec.attempts = attempt + 1;
-      this.#save(true); // MUST be on disk before the tx can reach the network
+      const onDisk = this.#save(true); // MUST be on disk before the tx can reach the network
 
       let outcome = 'sent';
+      if (!onDisk) {
+        outcome = 'unsent';
+        Object.assign(rec, before);
+        log('error', 'cannot write the ledger — tx NOT sent', { id: rec.id, attempt });
+        if (attempt === 0) {
+          rec.state = 'failed';
+          rec.nonce = nonceBefore;
+          rec.openNonce = openNonceBefore;
+          rec.error =
+            'the relay cannot write to its disk — the claim was NOT submitted and no gas was spent; please resubmit later';
+          this.#save(true);
+          return;
+        }
+      }
       try {
-        await this.walletClient.sendRawTransaction({ serializedTransaction: rawTx });
+        if (onDisk) await this.walletClient.sendRawTransaction({ serializedTransaction: rawTx });
       } catch (e) {
         outcome = sendOutcome(e);
-        const error = oneLine(e.shortMessage ?? e.message);
+        const error = rpcReason(e);
         if (outcome === 'rejected') {
           Object.assign(rec, before); // this tx does not exist on the network
           if (attempt === 0 && !reusingNonce) {
@@ -749,7 +795,7 @@ export class Relayer {
         }
       }
 
-      if (outcome !== 'rejected') {
+      if (outcome !== 'rejected' && outcome !== 'unsent') {
         log('info', 'claim tx broadcast', {
           id: rec.id,
           txHash: hash,
@@ -810,6 +856,7 @@ export class Relayer {
     rec.blockNumber = receipt.blockNumber ? receipt.blockNumber.toString() : null;
     rec.txHash = receipt.transactionHash;
     rec.rawTx = null;
+    if (rec.openNonce != null) this.#noteSpent(rec.openNonce);
     rec.openNonce = null; // the nonce is spent
     const spentWei = this.#accountGas(rec, receipt);
     if (receipt.status === 'success') {
@@ -844,6 +891,7 @@ export class Relayer {
     }
   }
 
+  /** Returns false if an immediate save did NOT reach the disk. */
   #save(immediate = false) {
     this.#prune();
     this.store.data.submissions = [...this.records.values()];
@@ -852,10 +900,10 @@ export class Relayer {
       // hit disk synchronously — the 200ms debounce leaves a window where a
       // crash would lose the txHash and cause a duplicate broadcast on restart.
       this.store.scheduleSave();
-      this.store.flush();
-    } else {
-      this.store.scheduleSave();
+      return this.store.flush() !== false;
     }
+    this.store.scheduleSave();
+    return true;
   }
 
   stats() {

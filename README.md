@@ -11,7 +11,7 @@ fully community-owned, privacy-preserving airdrop on Base.
   *inside* the Halo2-ZK proof. A relay can only choose *when/whether* to broadcast, never *who gets paid*.
 
 > Unofficial community infrastructure. ZKMist contracts are **immutable and unaudited** — read the
-> upstream [SECURITY.md](https://github.com/ph4n70mr1ddl3r/zkmist/blob/main/SECURITY.md) before claiming.
+> upstream [SECURITY.md](https://github.com/ph4n70mr1ddl3r/zkmist/blob/master/SECURITY.md) before claiming.
 
 ---
 
@@ -115,7 +115,8 @@ the gas payer, so donations directly fund free claims. Plain ETH transfers only:
 - ⚠️ donations are irreversible plain transfers; there is no refund logic and no reward
 
 Donation tracking scans each new Base block (~2s) for successful transfers to the relay address and confirms
-them after `DONATION_CONFIRMATIONS` blocks.
+them after `DONATION_CONFIRMATIONS` blocks if the tx is still on the chain. A donation that a reorg removed
+for good is dropped from the ledger.
 
 ---
 
@@ -144,7 +145,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint. This much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
 | `MAX_FEE_GWEI` | `0.5` | Most the relay will pay per gas. Above it, claims are refused (`503`) until fees drop; fee bumps never exceed it |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
-| `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network |
+| `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network. Requests the relay itself can't serve (`503`, full queue) don't count, up to 10× the limit |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Covers at most ~19 blocks/s (a day of Base takes 40+ minutes), so start at your wallet's first donation, not earlier |
@@ -160,7 +161,10 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   `needsDonations` is your gauge.
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
   re-checked every 30s and become `mined` or `failed` once their tx can be settled; `failed` with "out of gas" means: ask for donations.
-- **Interrupted txs**: each signed tx is flushed to disk *before* it is sent. On restart the relay
+- **One copy per wallet**: never run two relays with the same key or `DATA_DIR`. A second copy on the same
+  port exits before touching anything; on a different port nothing stops it.
+- **Interrupted txs**: each signed tx is flushed to disk *before* it is sent; if that write fails (e.g. disk
+  full), the claim fails and nothing is sent. On restart the relay
   re-sends the identical tx if the claim is still open, waits for its receipt (45s) before touching
   the rest of the queue, then marks it `unknown`. A resubmitted `unknown` claim reuses the old nonce
   until that nonce is spent, so a claim is never mined twice.
@@ -206,5 +210,5 @@ donation endpoints.
 ## License
 
 MIT. Links to the upstream ZKMist project: [README](https://github.com/ph4n70mr1ddl3r/zkmist) ·
-[Claiming guide](https://github.com/ph4n70mr1ddl3r/zkmist/blob/main/CLAIMING_GUIDE.md) ·
+[Claiming guide](https://github.com/ph4n70mr1ddl3r/zkmist/blob/master/CLAIMING_GUIDE.md) ·
 [BitcoinTalk [ANN]](https://bitcointalk.org/index.php?topic=5602128)
