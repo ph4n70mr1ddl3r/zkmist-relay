@@ -1198,3 +1198,110 @@ test('starting the relay removes proof data an older version kept', (t) => {
   relayer.start();
   assert.deepEqual(store.data.submissions.map((r) => r.calldata), [null, null]);
 });
+
+// ── stuck txs: fees follow the price, not the number of retries ──
+
+const feesOf = (raw) => parseTransaction(raw).maxFeePerGas;
+const idleRetry = async (relayer) => {
+  relayer.stuckRetry.at = 0; // skip the pause
+  await relayer.retryStuck();
+};
+
+test('retries of a stuck claim at a steady price re-send its last tx instead of raising the fee', async () => {
+  let gas = 404_000n;
+  const { relayer, chain } = setup({ publicClient: { estimateGas: async () => (gas += 10n) } }); // estimates vary a little
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(chain.sent.length, 4);
+  const last = chain.sent.at(-1);
+  assert.equal(feesOf(last), 1_900n);
+  for (let i = 0; i < 10; i++) await idleRetry(relayer);
+  assert.equal(chain.sent.length, 44, 'it is still sent again every time');
+  assert.deepEqual([...new Set(chain.sent.slice(4))], [last]);
+  assert.equal(rec.txHashes.length, 4, 'and not listed again');
+  assert.deepEqual([rec.state, rec.openNonce], ['unknown', '5']);
+});
+
+test('new claims behind a stuck tx do not drive its fee up either', async () => {
+  const { relayer, chain } = setup();
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  for (const b of ['12', '13', '14', '15']) {
+    await settled(relayer.enqueue({ ...CLAIM, nullifier: '0x' + b.repeat(32) }, '0xbeef', SIM));
+  }
+  assert.ok(chain.sent.length > 4);
+  assert.ok(chain.sent.every((raw) => feesOf(raw) <= 1_900n));
+});
+
+test('a stuck tx is still raised when the network price has risen above it', async () => {
+  let price = 1_000n;
+  const { relayer, chain } = setup({
+    publicClient: { estimateFeesPerGas: async () => ({ maxFeePerGas: price, maxPriorityFeePerGas: 10n }) },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  price = 10_000n;
+  await idleRetry(relayer);
+  assert.deepEqual(chain.sent.slice(4).map(feesOf), [10_000n, 13_000n, 16_000n, 19_000n]);
+  assert.equal(rec.txHashes.length, 8);
+});
+
+test('a resubmission with another proof replaces the stuck tx with enough on top to be accepted', async () => {
+  const { relayer, chain } = setup();
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  await settled(relayer.enqueue(CLAIM, '0xbeef', SIM));
+  const [first, ...rest] = chain.sent.slice(4);
+  assert.equal(parseTransaction(first).data, '0xbeef');
+  assert.ok(feesOf(first) * 10n >= 1_900n * 11n, String(feesOf(first)));
+  assert.deepEqual([...new Set(rest)], [first], 'after that, it is re-sent unchanged');
+  assert.deepEqual(nonces(chain), [5]);
+});
+
+test('a ledger that lists a re-sent tx several times is cleaned up', () => {
+  const [h1, h2] = ['0x' + 'aa'.repeat(32), '0x' + 'bb'.repeat(32)];
+  const { relayer } = setup({
+    submissions: [{ ...CLAIM, id: 'x', state: 'unknown', openNonce: '5', txHash: h2, txHashes: [h1, h2, h2, h2] }],
+  });
+  assert.deepEqual(relayer.getRecord('x').txHashes, [h1, h2]);
+});
+
+// ── refused resubmissions, downtime ──
+
+test('a refused resubmission names the earlier tx for as long as that one may still land', async () => {
+  let price = 1_000n;
+  const { relayer, chain } = setup({
+    config: { maxFeePerGasWei: 5_000n },
+    publicClient: { estimateFeesPerGas: async () => ({ maxFeePerGas: price, maxPriorityFeePerGas: 10n }) },
+  });
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  const last = keccak256(chain.sent.at(-1));
+  price = 6_000n;
+  const again = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(again.state, 'failed');
+  assert.match(again.error, /this attempt was NOT submitted/);
+  assert.equal(relayer.earlierTxHash(again), last);
+
+  const fresh = await settled(relayer.enqueue(OTHER, '0xbeef', SIM));
+  assert.equal(relayer.earlierTxHash(fresh), null, 'nothing was ever sent for this one');
+
+  chain.latest = 6; // the nonce went to another tx
+  await relayer.reconcile(again);
+  await new Promise((r) => setTimeout(r, 40));
+  await relayer.reconcile(again);
+  assert.equal(again.openNonce, null);
+  assert.equal(relayer.earlierTxHash(again), null);
+});
+
+test('time the relay was not running does not count as an outage', async () => {
+  const longAgo = new Date(Date.now() - 7 * 3_600_000).toISOString();
+  const { relayer } = setup({
+    outageGiveUpMs: 6 * 3_600_000,
+    submissions: [{ ...CLAIM, id: 'x', state: 'queued', calldata: '0xdead', openNonce: null, txHashes: [], heldSince: longAgo }],
+    publicClient: { getTransactionReceipt: async ({ hash }) => receipt(hash) },
+  });
+  const { readContract } = relayer.publicClient;
+  relayer.publicClient.readContract = async () => outage();
+  relayer.start();
+  const rec = relayer.getRecord('x');
+  while (!rec.note && rec.state !== 'failed') await new Promise((r) => setTimeout(r, 5)); // the first try hits the outage
+  assert.equal(rec.state, 'queued', rec.error);
+  relayer.publicClient.readContract = readContract;
+  assert.equal((await settled(rec)).state, 'mined', rec.error);
+});

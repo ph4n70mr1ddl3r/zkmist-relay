@@ -391,8 +391,10 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
         r1 = await request(port, 'GET', '/api/status');
       }
       assert.equal(r1.status, 503, 'status during an eth_call outage must 503, got ' + r1.status);
+      // The 503 is sent as soon as ONE of its three parallel reads fails; let the
+      // other two arrive, or they would be mistaken for reads by the repeat.
+      await until(() => rpcA.state.ethCalls - before >= 3, 5_000, 'the first (uncached) 503 must attempt upstream reads');
       const afterFirst = rpcA.state.ethCalls - before;
-      assert.ok(afterFirst > 0, 'the first (uncached) 503 must attempt upstream reads');
 
       // Repeat within the TTL window: served from the negative cache —
       // instant, and it must NOT re-issue a single eth_call to the RPC.

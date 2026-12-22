@@ -456,3 +456,46 @@ test('claims arriving together cannot overfill the queue', { timeout: 30_000 }, 
   assert.equal(codes.filter((c) => c === 202).length, 3, codes.join()); // one in progress, two waiting
   assert.equal(codes.filter((c) => c === 429).length, 7, codes.join());
 });
+
+test('429 and 503 say when to try again, in the header too', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node, { RATE_MAX: '1', RATE_WINDOW_MIN: '10' });
+  const post = async (body) => {
+    const res = await fetch(relay.url('/api/claim'), { method: 'POST', body });
+    return { status: res.status, header: res.headers.get('retry-after'), json: await res.json() };
+  };
+  node.down.add('eth_call');
+  const outage = await post(JSON.stringify(proofFor(1)));
+  assert.deepEqual([outage.status, outage.header, outage.json.retryAfterSeconds], [503, '30', 30]);
+  const bad = await post('{}');
+  assert.deepEqual([bad.status, bad.header], [400, null]);
+  const limited = await post('{}');
+  assert.equal(limited.status, 429);
+  assert.equal(limited.header, String(limited.json.retryAfterSeconds));
+  assert.ok(Number(limited.header) > 500 && Number(limited.header) <= 601, limited.header);
+});
+
+test('the status of a refused resubmission shows the earlier tx that may still be mined', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const id = '00000000-0000-4000-8000-000000000001';
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-refused-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dataDir, 'submissions.json'), JSON.stringify({
+    totalGasSpentWei: '0',
+    submissions: [{
+      id, state: 'failed', refused: true, error: 'fees — this attempt was NOT submitted', nullifier: word(1n),
+      recipient: AIRDROP_ADDRESS, txHash: null, txHashes: [word(2n), word(3n)], openNonce: '0', nonce: null,
+    }],
+  }));
+  const relay = await boot(t, node, { DATA_DIR: dataDir });
+  const rec = await (await fetch(relay.url('/api/claim/' + id))).json();
+  assert.deepEqual([rec.state, rec.txHash], ['failed', word(3n)]);
+  assert.match(rec.note, /may still be mined/);
+});
+
+test('the landing page leaves no unexplained placeholder', { timeout: 30_000 }, async (t) => {
+  const relay = await boot(t, await startNode(), { DRY_RUN: '1' });
+  const html = await (await fetch(relay.url('/'), { headers: { accept: 'text/html' } })).text();
+  assert.doesNotMatch(html, /\$\{/);
+  assert.match(html, /in place of <code>YOUR_RELAY_HOST<\/code>/);
+});

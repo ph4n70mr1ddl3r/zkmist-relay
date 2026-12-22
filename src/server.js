@@ -33,6 +33,7 @@ import {
 const RELAY_VERSION = '1.0.0';
 const MAX_BODY_BYTES = 64 * 1024;
 const BODY_TIMEOUT_MS = 10_000;
+const RPC_RETRY_AFTER_S = 30; // what a client is told to wait when the RPC doesn't answer
 
 // ── bootstrap ──────────────────────────────────────────────────────────────
 loadEnvFile();
@@ -117,6 +118,7 @@ async function bootChecks() {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+/** `retryAfterSeconds` in the answer is also sent as the standard Retry-After header. */
 function send(res, status, obj) {
   const body = JSON.stringify(jsonSafe(obj), null, 2);
   res.writeHead(status, {
@@ -126,6 +128,9 @@ function send(res, status, obj) {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'X-Content-Type-Options': 'nosniff',
+    ...(obj.retryAfterSeconds
+      ? { 'Retry-After': String(obj.retryAfterSeconds), 'Access-Control-Expose-Headers': 'Retry-After' }
+      : {}),
   });
   res.end(body);
 }
@@ -212,6 +217,12 @@ function takeRateSlot(key, budgetMultiplier = 1) {
   if (b.count >= budget || b.faults >= budget * RELAY_FAULT_MULTIPLIER) return null;
   b.count += 1;
   return b;
+}
+
+/** Seconds until a client that is over budget may try again. */
+function rateRetrySeconds(key) {
+  const start = rateBuckets.get(key)?.start ?? Date.now();
+  return Math.max(1, Math.floor((start + config.rateWindowMs - Date.now()) / 1000) + 1);
 }
 
 /** Give a slot back: the request failed because of the relay, not the client. */
@@ -423,7 +434,9 @@ async function handleClaimPost(req, res) {
   const { key: ip, shared: sharedBucket } = requestIp(req);
   const slot = takeRateSlot(ip, sharedBucket ? FALLBACK_RATE_MULTIPLIER : 1);
   if (!slot) {
-    throw httpError(429, 'rate limit exceeded — try again later (also consider running the zkmist CLI yourself and paying your own gas, or use another relay)');
+    throw httpError(429, 'rate limit exceeded — try again later (also consider running the zkmist CLI yourself and paying your own gas, or use another relay)', {
+      retryAfterSeconds: rateRetrySeconds(ip),
+    });
   }
   try {
     await acceptClaim(req, res);
@@ -451,6 +464,7 @@ async function acceptClaim(req, res) {
       {
         donateAddress: config.relayAddress,
         donateUrl: BASESCAN_ADDR_URL + config.relayAddress,
+        retryAfterSeconds: 600,
       }
     );
   }
@@ -666,13 +680,13 @@ ${donateCardHtml()}
 <ol>
 <li>Generate a proof locally with the open-source CLI (never paste keys into websites):<br>
 <code>zkmist fetch && zkmist check 0xYourL1Address && zkmist prove</code></li>
-<li>Send the proof file to this relay:<br>
+<li>Send the proof file to this relay (put its address, as shown in your browser, in place of <code>YOUR_RELAY_HOST</code>):<br>
 <pre>PROOF=$(ls -t ~/.zkmist/proofs/zkmist_proof_*.json | head -n 1)
-curl -sS -X POST ${'${RELAY_URL}'}/api/claim \\
+curl -sS -X POST https://YOUR_RELAY_HOST/api/claim \\
   -H 'Content-Type: application/json' \\
   --data-binary @"$PROOF"</pre></li>
-<li>Poll the returned <code>statusUrl</code> until the claim is mined, then check
-<code>0x${'${RECIPIENT}'}</code> on <a href="https://basescan.org">basescan</a> for your 10,000 ZKM.</li>
+<li>Poll the returned <code>statusUrl</code> until the claim is mined, then look up your
+recipient address on <a href="https://basescan.org">basescan</a> for your 10,000 ZKM.</li>
 </ol>
 <p class="muted">Privacy: the relay can never alter your recipient or steal the claim (both are bound inside the ZK proof),
 but it does learn your nullifier + recipient + timing. Use Tor/VPN if that matters to you — this relay does not log IPs.</p></div>
@@ -821,6 +835,8 @@ const server = http.createServer(async (req, res) => {
           status = 404;
           return;
         }
+        const earlierTx = relayer.earlierTxHash(rec);
+        const txHash = rec.txHash ?? earlierTx;
         send(res, 200, {
           id: rec.id,
           state: rec.state,
@@ -829,8 +845,8 @@ const server = http.createServer(async (req, res) => {
           nullifier: rec.nullifier,
           recipient: rec.recipient,
           claimAmountWei: CLAIM_AMOUNT_WEI.toString(),
-          txHash: rec.txHash,
-          txUrl: rec.txHash ? BASESCAN_TX_URL + rec.txHash : null,
+          txHash,
+          txUrl: txHash ? BASESCAN_TX_URL + txHash : null,
           blockNumber: rec.blockNumber,
           gasUsed: rec.gasUsed,
           gasPaidBy: 'relay (free for claimant)',
@@ -840,6 +856,9 @@ const server = http.createServer(async (req, res) => {
           minedAt: rec.minedAt,
           error: rec.error,
           ...(rec.note ? { note: rec.note } : {}),
+          ...(earlierTx && !claimsEnded()
+            ? { note: 'a transaction from an earlier submission of this claim (txHash) may still be mined — if it is, this status becomes "mined"' }
+            : {}),
           ...(rec.supersededBy
             ? {
                 supersededBy: rec.supersededBy,
@@ -864,6 +883,7 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     const failure = errorResponse(e); // hides internal errors; they are logged, redacted, instead
     status = failure.status;
+    if (status === 503) failure.payload.retryAfterSeconds ??= RPC_RETRY_AFTER_S;
     if (status >= 500 && !e.quiet) {
       log('error', 'request failed', { path, error: oneLine(e.message), stack: oneLine(e.stack) });
     }

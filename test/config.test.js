@@ -155,3 +155,23 @@ test('LOG_LEVEL, BASE_RPC_URL and TRUSTED_PROXIES: typos refuse to start, and th
   const lines = captureConsoleLogs(() => loadConfig({ DRY_RUN: '1', TRUSTED_PROXIES: '203.0.113.7' }));
   assert.ok(lines.some((l) => l.includes('no effect')), 'set without TRUST_PROXY');
 });
+
+test('RELAY_PRIVATE_KEY: 0x is optional; anything but 32 bytes of hex is refused without echoing it', () => {
+  const quiet = (env) => {
+    let config;
+    captureConsoleLogs(() => (config = loadConfig(env)));
+    return config;
+  };
+  const address = quiet({ RELAY_PRIVATE_KEY: '0x' + '01'.repeat(32) }).relayAddress;
+  assert.equal(quiet({ RELAY_PRIVATE_KEY: ` ${'01'.repeat(32)} ` }).relayAddress, address);
+  for (const key of ['01'.repeat(33), '0x' + '01'.repeat(33), '0x1234', '0x' + 'zz'.repeat(32), '0x' + 'ff'.repeat(32)]) {
+    assert.throws(() => quiet({ RELAY_PRIVATE_KEY: key }), (e) => {
+      assert.match(e.message, /RELAY_PRIVATE_KEY is not a valid/);
+      assert.ok(!e.message.includes(key.slice(2)) && !e.message.includes(String(2n ** 256n - 1n)), e.message);
+      return true;
+    }, key);
+  }
+  for (const zeros of ['0'.repeat(64), '0x' + '0'.repeat(64)]) {
+    assert.throws(() => quiet({ RELAY_PRIVATE_KEY: zeros }), /required unless DRY_RUN/);
+  }
+});

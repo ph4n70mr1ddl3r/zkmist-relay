@@ -121,13 +121,19 @@ export function loadConfig(env = process.env) {
 
   let account = null;
   let relayAddress = null;
-  const key = env.RELAY_PRIVATE_KEY;
-  if (key && key.trim() && !/^0x0{64}$/i.test(key.trim())) {
+  const key = (env.RELAY_PRIVATE_KEY ?? '').trim().replace(/^0x/i, '');
+  if (key && !/^0{64}$/.test(key)) {
+    // Checked here: viem cuts off the first two characters unseen, so a wrong key
+    // could open another wallet. The value is never echoed, and neither is viem's
+    // error, which can contain it.
+    if (!/^[0-9a-f]{64}$/i.test(key)) {
+      throw new Error('RELAY_PRIVATE_KEY is not a valid private key (expected 64 hex digits, with or without 0x in front)');
+    }
     try {
-      account = privateKeyToAccount(key.trim());
+      account = privateKeyToAccount(`0x${key}`);
       relayAddress = account.address;
-    } catch (e) {
-      throw new Error(`RELAY_PRIVATE_KEY is not a valid secp256k1 private key: ${oneLine(e.message)}`);
+    } catch {
+      throw new Error('RELAY_PRIVATE_KEY is not a valid secp256k1 private key (out of range)');
     }
   } else if (!dryRun) {
     throw new Error(

@@ -53,11 +53,11 @@ Claimant (local)                    This relay                          Base mai
 | Layer | Mechanism |
 |---|---|
 | Proof tampering | Impossible to redirect funds — public inputs are constrained by the circuit |
-| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`), and nothing is broadcast while the chain can't be read (`503`). A claim already queued by then waits for the RPC to come back (up to 6 hours) |
+| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`), and nothing is broadcast while the chain can't be read (`503`). A claim already queued by then waits for the RPC to come back (up to 6 hours, counted anew after a restart) |
 | Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
 | Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
 | Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
-| Stuck txs | Same-nonce fee escalation (max 3 bumps: 1.3×/1.6×/1.9× of the original, or the current network price if that is higher, never above `MAX_FEE_GWEI`); it stops early if the nullifier turns up claimed on-chain or the claim window closes. A tx still stuck after that is re-priced before any later claim is sent, since it would block them all. With no later claim, it is submitted again while the queue is idle: within about 30 seconds, then after pauses growing from 5 minutes to 1 hour |
+| Stuck txs | Same-nonce fee escalation (max 3 bumps: 1.3×/1.6×/1.9× of the original, or the current network price if that is higher, never above `MAX_FEE_GWEI`). A tx that already pays as much is re-sent unchanged instead, so repeated rounds don't drive the fee up while the network price stays the same. Escalation stops early if the nullifier turns up claimed on-chain or the claim window closes. A tx still stuck after that is re-priced before any later claim is sent, since it would block them all. With no later claim, it is submitted again while the queue is idle: within about 30 seconds, then after pauses growing from 5 minutes to 1 hour |
 | Donation exhaustion | Circuit breaker: when balance < `MIN_RELAY_BALANCE_ETH`, new claims get `503` + the donation address; `/api/status` shows `needsDonations`. Once the claim window has closed for good, the relay stops asking for donations |
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
 | Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending). Resubmitting an `unknown` claim reuses its nonce, so only one of its txs can ever be mined |
@@ -80,7 +80,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `GET /` | Human landing page (HTML) or JSON index |
 | `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
-| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; while the relay can't reach Base, a claim stays `queued` with a `note`; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; while the relay can't reach Base, a claim stays `queued` with a `note`; a resubmitted failed attempt links to its replacement via `supersededBy`; if a resubmission is refused while an earlier tx may still be mined, a `note` says so and `txHash` is that tx. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
@@ -102,7 +102,8 @@ curl -sS https://YOUR_RELAY_HOST/api/claim/<id>     # poll until state == mined
 Responses: `202` queued · `200` duplicate/idempotent replay · `400` validation · `409` already
 claimed / window closed · `422` proof rejected by on-chain simulation ·
 `429` rate-limited or queue full · `503` relay out of gas (donate!) or RPC unavailable
-(says nothing about your proof — try again shortly).
+(says nothing about your proof — try again shortly). `429` and `503` answers say how long
+to wait, in the `Retry-After` header and as `retryAfterSeconds`.
 
 ### Donate (permissionless)
 
@@ -142,7 +143,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 
 | Var | Default | Meaning |
 |---|---|---|
-| `RELAY_PRIVATE_KEY` | — | Relay gas wallet key (= donation address). Required unless `DRY_RUN=1` |
+| `RELAY_PRIVATE_KEY` | — | Relay gas wallet key (= donation address): 64 hex digits, with or without `0x`. Required unless `DRY_RUN=1` |
 | `BASE_RPC_URL` | `https://mainnet.base.org` | Base RPC. Prefer your own/private node |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | HTTP bind |
 | `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint, also those already queued. About this much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
