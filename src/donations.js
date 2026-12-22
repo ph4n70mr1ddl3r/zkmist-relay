@@ -8,6 +8,12 @@
 // double-count a donation. A backfill has its own persisted cursor: it can be
 // requested at any time and never delays the live scan.
 //
+// Speed: Base makes several blocks per second, so reading every block barely
+// keeps up. The relay wallet can't lose ETH without using a nonce, so if its
+// balance AND nonce are the same at both ends of a range, no donation arrived
+// in it and the range is skipped. RPCs that don't serve old state are fine too:
+// every block is then read, without pausing until the scan has caught up.
+//
 // Notes / limitations (documented in README):
 // - Only plain, successful ETH transfers are counted. ERC-20s sent to the
 //   wallet cannot pay gas and are NOT tracked (operator must sweep them).
@@ -17,7 +23,7 @@
 // - Transfers below minValueWei are not listed (they still count toward the
 //   balance): dust is nearly free to send, and every entry is kept forever.
 // - A donation is confirmed only if its receipt still exists once it is deep
-//   enough. One that a reorg removed for good is dropped from the ledger.
+//   and old enough (blocks alone say little: their pace can change). One that a reorg removed for good is dropped from the ledger.
 
 import { oneLine } from './util.js';
 
@@ -25,6 +31,8 @@ const MAX_LIVE_BLOCKS_PER_TICK = 24;
 const MAX_BACKFILL_BLOCKS_PER_TICK = 48;
 const FETCH_CONCURRENCY = 4;
 const MAX_CONFIRMS_PER_TICK = 24;
+const SEARCH_CHUNK = 24n; // a change in the wallet is located to within this many blocks
+const CONFIRM_MS = 20_000;
 const DROP_MISSING_MS = 10 * 60_000;
 
 export class DonationTracker {
@@ -42,9 +50,10 @@ export class DonationTracker {
    * @param {bigint|null} opts.scanFrom backfill from this block (null = live only)
    * @param {bigint} [opts.minValueWei] smallest transfer worth listing
    * @param {number} [opts.dropMissingMs] how long a receipt must stay missing before its donation is dropped
+   * @param {number} [opts.confirmMs] how long ago a donation must have been seen to be confirmed
    * @param {boolean} opts.dryRun true in DRY_RUN: the wallet is a throwaway, donations are "not accepted"
    */
-  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, minValueWei = 1n, dryRun = false, dropMissingMs = DROP_MISSING_MS, log: logFn }) {
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, minValueWei = 1n, dryRun = false, dropMissingMs = DROP_MISSING_MS, confirmMs = CONFIRM_MS, log: logFn }) {
     this.publicClient = publicClient;
     this.relayAddress = relayAddress;
     this.dryRun = dryRun;
@@ -55,6 +64,7 @@ export class DonationTracker {
     this.log = logFn;
     this.timer = null;
     this.dropMissingMs = dropMissingMs;
+    this.confirmMs = confirmMs;
     /** @type {Map<string, number>} txHash -> when its receipt was first found missing */
     this.missingSince = new Map();
     // Highest block fully processed for incoming-transfer detection. Restored
@@ -77,13 +87,14 @@ export class DonationTracker {
     if (!this.relayAddress || this.dryRun) return;
     this.#stopped = false;
     const tick = async () => {
+      let delay = intervalMs;
       try {
-        await this.pollOnce();
+        if (await this.pollOnce()) delay = 0;
       } catch (e) {
         this.log('warn', 'donation scan failed', { error: oneLine(e.shortMessage ?? e.message) });
       } finally {
         if (this.#stopped) return; // stop() landed mid-tick — do NOT re-arm
-        this.timer = setTimeout(tick, intervalMs);
+        this.timer = setTimeout(tick, delay);
         this.timer.unref?.();
       }
     };
@@ -102,6 +113,7 @@ export class DonationTracker {
     this.timer = null;
   }
 
+  /** @returns {Promise<boolean>} true if the live scan is still behind the chain */
   async pollOnce() {
     const head = await this.publicClient.getBlockNumber();
 
@@ -118,6 +130,7 @@ export class DonationTracker {
       this.lastScanned = upTo;
       this.store.data.lastScanned = Number(upTo);
     });
+    if (this.lastScanned < head) return true; // live blocks come first
     const job = this.store.data.backfill;
     if (this.scanFrom !== null && job && job.next <= job.to) {
       await this.#scan(BigInt(job.next), BigInt(job.to), MAX_BACKFILL_BLOCKS_PER_TICK, (upTo) => {
@@ -125,11 +138,17 @@ export class DonationTracker {
       });
       if (job.next > job.to) this.log('info', 'donation backfill complete', { from: job.from, to: job.to });
     }
+    return false;
   }
 
   /** Confirm donations that are deep enough and still on the chain. */
   async #confirm(head) {
-    const due = this.store.data.donations.filter((d) => !d.confirmed && head >= d.blockNumber + this.confirmations);
+    const due = this.store.data.donations.filter(
+      (d) =>
+        !d.confirmed &&
+        head >= d.blockNumber + this.confirmations &&
+        !(Date.now() - Date.parse(d.seenAt) < this.confirmMs), // an unreadable date doesn't block it
+    );
     for (const d of due.slice(0, MAX_CONFIRMS_PER_TICK)) {
       let receipt;
       try {
@@ -156,6 +175,7 @@ export class DonationTracker {
         // A reorg moved it to another block: count confirmations from there.
         this.#remove(d);
         d.blockNumber = minedIn;
+        d.seenAt = new Date().toISOString();
         this.#insert(d);
       }
       this.store.scheduleSave();
@@ -185,20 +205,62 @@ export class DonationTracker {
     this.log('info', 'donation backfill started', { from, blocks: Number(this.lastScanned) - from + 1 });
   }
 
+  /** Balance and nonce of the wallet after a block; null if the RPC can't tell. */
+  async #walletAt(blockNumber) {
+    if (blockNumber < 0n) return null;
+    try {
+      const at = { address: this.relayAddress, blockNumber };
+      const [balance, nonce] = await Promise.all([
+        this.publicClient.getBalance(at),
+        this.publicClient.getTransactionCount(at),
+      ]);
+      return `${balance}/${nonce}`;
+    } catch {
+      return null; // no old state, or an outage — reading the blocks will tell
+    }
+  }
+
   /**
-   * Scan up to maxBlocks of [from, to], a few at a time. Progress is reported
-   * after every batch, so an RPC error only repeats the batch it hit.
+   * Last block of [from, to] up to which certainly no donation arrived;
+   * from - 1 if there is none, or if that can't be told.
+   */
+  async #quietUntil(from, to) {
+    const [before, after] = await Promise.all([this.#walletAt(from - 1n), this.#walletAt(to)]);
+    if (before === null || after === null) return from - 1n;
+    if (before === after) return to;
+    let quiet = from - 1n;
+    let changed = to;
+    while (changed - quiet > SEARCH_CHUNK) {
+      const mid = (quiet + changed) / 2n;
+      if ((await this.#walletAt(mid)) === before) quiet = mid;
+      else changed = mid;
+    }
+    return quiet;
+  }
+
+  /**
+   * Scan [from, to]: skip the quiet stretches and read at most maxBlocks blocks,
+   * a few at a time. Progress is reported after every step, so an RPC error only
+   * repeats the step it hit.
    */
   async #scan(from, to, maxBlocks, onProgress) {
-    const last = from + BigInt(maxBlocks) - 1n < to ? from + BigInt(maxBlocks) - 1n : to;
-    while (from <= last) {
-      const batch = [];
-      for (let n = from; n <= last && batch.length < FETCH_CONCURRENCY; n++) batch.push(n);
-      const found = await Promise.all(batch.map((n) => this.#donationsIn(n)));
-      for (const d of found.flat()) this.#record(d);
-      from = batch[batch.length - 1] + 1n;
-      onProgress(from - 1n);
+    const done = (upTo) => {
+      from = upTo + 1n;
+      onProgress(upTo);
       this.store.scheduleSave();
+    };
+    while (from <= to && maxBlocks > 0) {
+      const quiet = await this.#quietUntil(from, to);
+      if (quiet >= from) done(quiet);
+      const end = from + SEARCH_CHUNK - 1n < to ? from + SEARCH_CHUNK - 1n : to;
+      while (from <= end && maxBlocks > 0) {
+        const batch = [];
+        for (let n = from; n <= end && batch.length < Math.min(FETCH_CONCURRENCY, maxBlocks); n++) batch.push(n);
+        const found = await Promise.all(batch.map((n) => this.#donationsIn(n)));
+        for (const d of found.flat()) this.#record(d);
+        maxBlocks -= batch.length;
+        done(batch[batch.length - 1]);
+      }
     }
   }
 

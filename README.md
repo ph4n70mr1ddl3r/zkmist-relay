@@ -79,7 +79,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `GET /` | Human landing page (HTML) or JSON index |
 | `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
-| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is ~10 blocks deep; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
@@ -115,8 +115,9 @@ the gas payer, so donations directly fund free claims. Plain ETH transfers only:
 - ⚠️ **ERC-20s cannot pay gas** — tokens sent to the relay wallet are *not* usable and *not* auto-tracked
 - ⚠️ donations are irreversible plain transfers; there is no refund logic and no reward
 
-Donation tracking scans each new Base block (~2s) for successful transfers to the relay address and confirms
-them after `DONATION_CONFIRMATIONS` blocks if the tx is still on the chain. A donation that a reorg removed
+Donation tracking scans new Base blocks for successful transfers to the relay address and confirms
+them after `DONATION_CONFIRMATIONS` blocks (and at least 20 seconds) if the tx is still on the chain. Stretches in which
+the wallet's balance and nonce did not change contain no donation and are skipped. A donation that a reorg removed
 for good is dropped from the ledger.
 
 ---
@@ -148,8 +149,8 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network. Requests the relay itself can't serve (`503`, full queue) don't count, up to 10× the limit |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
-| `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
-| `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Covers at most ~19 blocks/s (a day of Base takes 40+ minutes), so start at your wallet's first donation, not earlier |
+| `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed; it also takes at least 20 seconds, since Base makes several blocks per second |
+| `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Fast if your RPC serves old balances (the public default does). Otherwise every block is read, and a day of Base (~430,000 blocks) takes many hours, so start at your wallet's first donation, not earlier |
 | `MIN_DONATION_ETH` | `0.00001` | Smallest transfer listed in `/api/donors`. Keeps dust spam from growing the ledger forever |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
 | `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |

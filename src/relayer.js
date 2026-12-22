@@ -35,8 +35,11 @@ const SPENT_CONFIRM_MS = 20_000;
 // How long our own mined nonce outranks the RPC's answer. Long enough for a
 // lagging node to catch up; bounded, so a reorg can't leave a nonce gap forever.
 const NONCE_FLOOR_MS = 60_000;
-// A mined claim is final once its receipt still exists this many blocks later.
+// A mined claim is final once its receipt still exists this many blocks AND this
+// much time later. Blocks alone say little (Base went from 2s to 0.2s blocks);
+// time alone would pass even while the chain stands still.
 const CLAIM_CONFIRMATIONS = 10n;
+const CLAIM_CONFIRM_MS = 20_000;
 // How long that receipt must stay missing before a reorg is blamed, not a lagging node.
 const REORG_CONFIRM_MS = 60_000;
 const GAS_MIN = 400_000n;
@@ -157,6 +160,7 @@ export class Relayer {
    * @param {import('./store.js').JsonStore} opts.store { submissions: [] }
    * @param {number} [opts.receiptTimeoutMs] wait per broadcast before bumping fees
    * @param {number} [opts.spentConfirmMs] how long a spent nonce must stay unexplained
+   * @param {number} [opts.confirmMs] how long ago a claim must have been mined to be final
    * @param {number} [opts.reorgConfirmMs] how long a mined claim's receipt must stay missing
    */
   constructor({
@@ -167,6 +171,7 @@ export class Relayer {
     store,
     receiptTimeoutMs = RECEIPT_TIMEOUT_MS,
     spentConfirmMs = SPENT_CONFIRM_MS,
+    confirmMs = CLAIM_CONFIRM_MS,
     reorgConfirmMs = REORG_CONFIRM_MS,
   }) {
     this.publicClient = publicClient;
@@ -176,6 +181,7 @@ export class Relayer {
     this.store = store;
     this.receiptTimeoutMs = receiptTimeoutMs;
     this.spentConfirmMs = spentConfirmMs;
+    this.confirmMs = confirmMs;
     this.reorgConfirmMs = reorgConfirmMs;
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
@@ -351,6 +357,18 @@ export class Relayer {
   }
 
   /**
+   * True if a tx of this claim may still sit at its nonce and hold up later ones:
+   * an unresolved claim, or its resubmission waiting further back in the queue.
+   */
+  #isStuck(rec) {
+    return (
+      rec.openNonce != null &&
+      this.#isOurs(rec) &&
+      (this.#isUnresolved(rec) || (rec.state === 'queued' && rec.txHashes.length > 0))
+    );
+  }
+
+  /**
    * True if the claim's txs were sent from the current wallet. Ledgers from
    * older versions don't name the sender; the wallet is assumed unchanged.
    */
@@ -380,6 +398,7 @@ export class Relayer {
       const head = await this.publicClient.getBlockNumber();
       for (const rec of due) {
         if (head < BigInt(rec.blockNumber ?? 0) + CLAIM_CONFIRMATIONS) continue;
+        if (Date.now() - Date.parse(rec.minedAt) < this.confirmMs) continue;
         const receipt = await this.#findReceipt(rec);
         if (receipt) {
           this.missingSince.delete(rec.id);
@@ -738,9 +757,7 @@ export class Relayer {
    */
   async #unblock() {
     for (;;) {
-      const stuck = [...this.records.values()].filter(
-        (r) => r.openNonce != null && this.#isOurs(r) && this.#isUnresolved(r),
-      );
+      const stuck = [...this.records.values()].filter((r) => this.#isStuck(r));
       if (stuck.length === 0) return { blocked: false };
       const mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
       const next = Math.max(mined, await rpcRetry(() => this.#txCount('pending'), 'nonce lookup'));
@@ -753,7 +770,11 @@ export class Relayer {
       if (!other) return { blocked: false };
 
       const nonce = Number(other.openNonce);
-      if (await rpcRetry(() => this.#readAirdrop('isClaimed', [other.nullifier]), 'nullifier check')) {
+      const landed = await rpcRetry(() => this.#readAirdrop('isClaimed', [other.nullifier]), 'nullifier check');
+      // Settled or resubmitted during the reads above? Then look again: working
+      // on the old record too would give one claim two live ones.
+      if (!this.#isStuck(other)) continue;
+      if (landed) {
         // Claimed by its own tx (nonce spent by now) or by someone else's?
         if ((await rpcRetry(() => this.#txCount('latest'), 'nonce lookup')) > nonce) continue;
         log('info', 'taking over the nonce of a stuck tx whose claim already landed', { id: other.id, nonce });
@@ -771,7 +792,8 @@ export class Relayer {
       }
       if (other.openNonce == null) continue; // settled — is anything else in the way?
       if (other.state === 'failed') {
-        // Not re-sent, but its earlier tx may still land: keep saying so.
+        // Not re-sent, but its earlier tx may still land: keep saying so. (A queued
+        // resubmission stays queued and gets its own turn.)
         Object.assign(other, { state, error, needsDonations, rawTx: null });
         this.#save();
       }

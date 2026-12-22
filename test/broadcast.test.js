@@ -580,6 +580,39 @@ test('no claim is sent behind a tx that stays stuck; the stuck one keeps its unk
   assert.equal(a.openNonce, '5');
 });
 
+test('a stuck claim resubmitted behind other claims is still re-priced before them', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  // All three arrive while b is still looking up nonces.
+  const b = m.add(OTHER, '0xbb');
+  const c = m.add({ ...CLAIM, nullifier: '0x' + '13'.repeat(32) }, '0xcc');
+  const again = m.add(CLAIM);
+  m.relayer.markSuperseded(a.id, again.id);
+  for (const r of [b, c, again]) await settled(r);
+  assert.deepEqual(nonces(m.chain), [5], 'nothing is sent behind the stuck tx');
+  for (const r of [b, c]) assert.match(r.error, /NOT submitted/);
+  assert.equal(again.state, 'unknown');
+  assert.equal(a.txHashes.length, 4, 'the replaced record is left alone');
+});
+
+test('a stuck claim resubmitted while the next one looks up nonces: the new record is the one mined', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  m.base = 100_000_000n;
+  m.paused = false;
+  const b = m.add(OTHER, '0xbb');
+  const again = m.add(CLAIM);
+  m.relayer.markSuperseded(a.id, again.id);
+  await settled(b);
+  await settled(again);
+  assert.equal(again.state, 'mined', again.error);
+  assert.equal(b.state, 'mined', b.error);
+  assert.equal(a.state, 'unknown');
+  assert.deepEqual(nonces(m.chain), [5, 6]);
+});
+
 test('a stuck claim that landed another way gives its nonce to the next claim', async () => {
   const m = market();
   m.paused = true;
@@ -765,6 +798,7 @@ async function minedOnce() {
       },
     },
   });
+  s.relayer.confirmMs = 0;
   s.relayer.reorgConfirmMs = 30;
   const rec = await settled(s.relayer.enqueue(CLAIM, '0xdead', SIM));
   assert.equal(rec.state, 'mined');
@@ -778,6 +812,17 @@ test('a mined claim is confirmed once its block is deep enough', async () => {
   await relayer.reconcileAll();
   assert.equal(rec.confirmed, false);
   c.head = 11n;
+  await relayer.reconcileAll();
+  assert.equal(rec.confirmed, true);
+});
+
+test('fast blocks alone do not make a mined claim final — it must also be old enough', async () => {
+  const { relayer, c, rec } = await minedOnce();
+  relayer.confirmMs = 20_000;
+  c.head = 1_000n;
+  await relayer.reconcileAll();
+  assert.equal(rec.confirmed, false);
+  rec.minedAt = new Date(Date.now() - 20_001).toISOString();
   await relayer.reconcileAll();
   assert.equal(rec.confirmed, true);
 });

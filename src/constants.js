@@ -15,9 +15,6 @@ export const AIRDROP_ADDRESS = getAddress('0x4c750652c84ce52215c093bd693f63defdb
 /** ZKMToken (ZKM) — ERC20 minted 10,000/claim. */
 export const ZKM_TOKEN_ADDRESS = getAddress('0xdd602129a871558d83c2517dc0e891db8f7efe0e');
 
-/** axiom Halo2-KZG verifier (embeds the VK). */
-export const VERIFIER_ADDRESS = getAddress('0x748a45244865a393f8b6300a3d1c7c15fb7b786c');
-
 /** Poseidon Merkle root over the 64,116,228 eligible addresses. */
 export const MERKLE_ROOT = '0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba';
 
@@ -35,7 +32,6 @@ export const PROOF_EXPECTED_BYTES = 1376;
 
 /** Claim economics (immutable on-chain). */
 export const CLAIM_AMOUNT_WEI = 10_000n * 10n ** 18n; // 10,000 ZKM
-export const MAX_CLAIMS = 1_000_000n;
 export const CLAIM_DEADLINE_TS = 1_798_761_600n; // 2027-01-01 00:00:00 UTC
 
 /** claim(bytes,bytes32,address) selector, cross-checked against cast sig. */

@@ -111,6 +111,7 @@ test('lifetime gas total survives record pruning (persisted running total)', asy
   const clients = makeClients({ receiptMode: 'receipt' });
   clients.publicClient.getBlockNumber = async () => 200n;
   const relayer = makeRelayer(clients, store);
+  relayer.confirmMs = 0; // deep enough is enough here
 
   // Just above MAX_PERSISTED_RECORDS (1000): the oldest mined records get
   // pruned once they are confirmed, but every tx's gas must stay in the lifetime total.

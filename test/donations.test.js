@@ -39,6 +39,7 @@ function makeTracker(chain, store, { confirmations = 8, scanFrom = null } = {}) 
     store,
     confirmations,
     scanFrom,
+    confirmMs: 0,
     log: noopLog,
   });
 }
@@ -206,7 +207,7 @@ async function pendingDonation(options) {
   const chain = makeChain([{ blockNumber: 100, tx: { hash: '0xr', from: DONOR, to: RELAY, value: 5n } }], 100);
   ctx.tracker = new DonationTracker({
     publicClient: { ...chain, getBlockNumber: async () => BigInt(ctx.head), getTransactionReceipt: (a) => ctx.receipt(a) },
-    relayAddress: RELAY, store, confirmations: 8, scanFrom: null, log: noopLog, ...options,
+    relayAddress: RELAY, store, confirmations: 8, scanFrom: null, confirmMs: 0, log: noopLog, ...options,
   });
   await ctx.tracker.pollOnce();
   assert.equal(store.data.donations.length, 1);
@@ -261,4 +262,60 @@ test('transfers below the minimum are not listed; one of exactly the minimum is'
   });
   await tracker.pollOnce();
   assert.deepEqual(tracker.list().map((d) => d.txHash), ['0xok']);
+});
+
+test('fast blocks alone do not confirm a donation — it must also be old enough', async () => {
+  const ctx = await pendingDonation({ confirmMs: 20_000 });
+  const [d] = ctx.store.data.donations;
+  ctx.head = 1_000;
+  await ctx.tracker.pollOnce();
+  assert.equal(d.confirmed, false);
+  d.seenAt = new Date(Date.now() - 20_001).toISOString();
+  await ctx.tracker.pollOnce();
+  assert.equal(d.confirmed, true);
+});
+
+/** A chain that also serves the wallet's old balances and nonces; counts blocks read. */
+function archiveChain(donations, head, spends = []) {
+  const chain = makeChain(donations, head);
+  const sum = (list, upTo) => list.filter((x) => x.blockNumber <= Number(upTo)).reduce((n, x) => n + x.tx.value, 0n);
+  const c = {
+    ...chain,
+    read: 0,
+    getBlock: (a) => (c.read++, chain.getBlock(a)),
+    getBalance: async ({ blockNumber }) => 10n ** 18n + sum(donations, blockNumber) - sum(spends, blockNumber),
+    getTransactionCount: async ({ blockNumber }) => spends.filter((s) => s.blockNumber <= Number(blockNumber)).length,
+  };
+  return c;
+}
+const at = (blockNumber, value = 5n) => ({ blockNumber, tx: { hash: '0x' + blockNumber, from: DONOR, to: RELAY, value } });
+
+test('a gap of millions of blocks is caught up in one poll, and no donation in it is missed', async () => {
+  const store = fakeStore();
+  store.data.lastScanned = 1_000;
+  const chain = archiveChain([at(1_001), at(6_000_000)], 6_000_500);
+  const tracker = makeTracker(chain, store);
+  while (await tracker.pollOnce());
+  assert.deepEqual(store.data.donations.map((d) => d.blockNumber), [1_001, 6_000_000]);
+  assert.equal(store.data.lastScanned, 6_000_500);
+  assert.ok(chain.read <= 48, `read ${chain.read} blocks`);
+});
+
+test('a donation that was spent again within the range is not skipped', async () => {
+  const store = fakeStore();
+  store.data.lastScanned = 0;
+  const tracker = makeTracker(archiveChain([at(500)], 1_000, [at(700)]), store); // same balance, other nonce
+  while (await tracker.pollOnce());
+  assert.deepEqual(store.data.donations.map((d) => d.blockNumber), [500]);
+});
+
+test('without old balances every block is read, and the scan does not pause until it has caught up', async () => {
+  const store = fakeStore();
+  store.data.lastScanned = 0;
+  const tracker = makeTracker(makeChain([at(239)], 240), store, { scanFrom: 0n });
+  tracker.start(300); // 10 polls' worth of blocks: 3s with pauses
+  await new Promise((r) => setTimeout(r, 800));
+  tracker.stop();
+  assert.equal(store.data.lastScanned, 240);
+  assert.equal(store.data.donations.length, 1);
 });

@@ -152,11 +152,11 @@ function readBody(req) {
       clearTimeout(timer);
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
-    req.on('error', (e) => {
+    req.on('error', () => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      reject(e); // transport-level failure — socket is already gone
+      reject(httpError(499, 'client disconnected before the body arrived')); // nobody left to answer
     });
   });
 }

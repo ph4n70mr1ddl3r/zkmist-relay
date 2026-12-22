@@ -101,7 +101,7 @@ function startFakeRpc({ claimedNullifiers = [] } = {}) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, state })));
 }
 
-function startRelay({ port, rpcPort, rateMax, dataDir }) {
+function startRelay({ port, rpcPort, rateMax, dataDir, logLevel = 'warn' }) {
   const proc = spawn(
     process.execPath,
     ['src/server.js'],
@@ -116,7 +116,7 @@ function startRelay({ port, rpcPort, rateMax, dataDir }) {
         RATE_MAX: String(rateMax),
         RATE_WINDOW_MIN: '60',
         DATA_DIR: dataDir,
-        LOG_LEVEL: 'warn',
+        LOG_LEVEL: logLevel,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
@@ -235,6 +235,30 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
     assert.equal(r.error, undefined, 'expected an HTTP response, got a socket error: ' + r.error);
     assert.equal(r.status, 413, r.body);
     assert.ok(r.body.includes('body too large'));
+  });
+
+  await t.test('a client that disconnects mid-upload is not logged as a relay error', async () => {
+    const port2 = await freePort();
+    const dataDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-int-'));
+    const relay2 = startRelay({ port: port2, rpcPort: rpcA.port, rateMax: 10, dataDir: dataDir2, logLevel: 'info' });
+    t.after(() => {
+      relay2.proc.kill('SIGKILL');
+      fs.rmSync(dataDir2, { recursive: true, force: true });
+    });
+    let text = '';
+    const collect = (c) => (text += c);
+    relay2.proc.stdout.on('data', collect);
+    relay2.proc.stderr.on('data', collect);
+    await waitHealthy(port2, 'relay2 did not start');
+    await new Promise((resolve) => {
+      const s = net.connect(port2, '127.0.0.1', () => {
+        s.write('POST /api/claim HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n{"a":');
+        setTimeout(() => resolve(s.destroy()), 100);
+      });
+    });
+    for (let i = 0; i < 100 && !text.includes('-> 499'); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(text.includes('POST /api/claim -> 499'), text);
+    assert.ok(!text.includes('request failed'), text);
   });
 
   await t.test('direct-mode rate limit uses the NORMAL budget (RATE_MAX, not ×20)', async () => {
