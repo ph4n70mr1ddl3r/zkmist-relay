@@ -252,3 +252,13 @@ test('a donation a reorg moved to a later block is confirmed from that block', a
   await ctx.tracker.pollOnce();
   assert.equal(d.confirmed, true);
 });
+
+test('transfers below the minimum are not listed; one of exactly the minimum is', async () => {
+  const tx = (hash, value) => ({ blockNumber: 10, tx: { hash, from: DONOR, to: RELAY, value } });
+  const tracker = new DonationTracker({
+    publicClient: makeChain([tx('0xdust', 99n), tx('0xok', 100n)], 10),
+    relayAddress: RELAY, store: fakeStore(), confirmations: 8, scanFrom: null, minValueWei: 100n, log: noopLog,
+  });
+  await tracker.pollOnce();
+  assert.deepEqual(tracker.list().map((d) => d.txHash), ['0xok']);
+});

@@ -109,10 +109,11 @@ function makeRelayer(clients, store) {
 test('lifetime gas total survives record pruning (persisted running total)', async () => {
   const store = fakeStore();
   const clients = makeClients({ receiptMode: 'receipt' });
+  clients.publicClient.getBlockNumber = async () => 200n;
   const relayer = makeRelayer(clients, store);
 
   // Just above MAX_PERSISTED_RECORDS (1000): the oldest mined records get
-  // pruned, but every tx's gas must stay in the lifetime total.
+  // pruned once they are confirmed, but every tx's gas must stay in the lifetime total.
   const N = 1005;
   for (let i = 1; i <= N; i++) {
     relayer.enqueue(
@@ -121,13 +122,9 @@ test('lifetime gas total survives record pruning (persisted running total)', asy
       { gasEstimate: 404_000n }
     );
   }
-  await until(
-    () =>
-      relayer.stats().queued === 0 &&
-      relayer.stats().pending === 0 &&
-      relayer.stats().totalTracked <= 1000,
-    10_000
-  );
+  await until(() => relayer.stats().queued === 0 && relayer.stats().pending === 0, 10_000);
+  assert.equal(relayer.stats().mined, N, 'a reorg could still undo these, so none is dropped yet');
+  await relayer.reconcileAll();
 
   assert.equal(relayer.stats().mined, 1000, 'records pruned down to the cap');
   assert.equal(

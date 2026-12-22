@@ -15,6 +15,10 @@
 // - Stuck txs are replaced via same-nonce fee escalation (max 3 bumps), which
 //   follows the current network price. A tx that is still stuck after that is
 //   re-priced before any later claim is sent behind it (see #unblock).
+// - A mined claim is re-checked once it is a few blocks deep; if a reorg removed
+//   its tx, the claim is open again (see #confirmMined).
+// - Nonces belong to a wallet: after a key rotation, those of the old one are
+//   never reused (see #isOurs).
 // - Balance guard: the relay refuses to queue when donations run dry and
 //   flags itself as needing donations instead of silently failing.
 
@@ -31,6 +35,10 @@ const SPENT_CONFIRM_MS = 20_000;
 // How long our own mined nonce outranks the RPC's answer. Long enough for a
 // lagging node to catch up; bounded, so a reorg can't leave a nonce gap forever.
 const NONCE_FLOOR_MS = 60_000;
+// A mined claim is final once its receipt still exists this many blocks later.
+const CLAIM_CONFIRMATIONS = 10n;
+// How long that receipt must stay missing before a reorg is blamed, not a lagging node.
+const REORG_CONFIRM_MS = 60_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
 const RESERVE_WEI = parseEther('0.00005');
@@ -57,18 +65,41 @@ function revertReason(e) {
   return /revert|gas required exceeds allowance|out of gas|invalid opcode/i.test(s) ? 'simulation reverted: ' + oneLine(s).slice(0, 220) : null;
 }
 
+// What nodes say when they refuse a tx for good.
+const REFUSALS = new RegExp(
+  [
+    'nonce (is )?too (low|high)',
+    'underpriced',
+    'insufficient funds',
+    'intrinsic gas',
+    'floor data gas',
+    'gas limit',
+    'less than block base fee',
+    'priority fee per gas higher than max fee',
+    'exceeds the configured cap',
+    'txpool is full',
+    'oversized data',
+    'invalid (sender|signature|chain id|transaction)',
+    'transaction type not supported',
+  ].join('|'),
+  'i',
+);
+// Parse error, invalid request, unknown method, invalid params: never processed.
+const REFUSAL_CODES = new Set([-32700, -32600, -32601, -32602]);
+
 /**
  * Classify a sendRawTransaction error:
  *   'known'    — the node already has this exact tx; same as success
- *   'rejected' — the node answered and refused it; it is not in the mempool
- *   'maybe'    — timeout, HTTP or internal error; the tx may have been accepted
+ *   'rejected' — the node refused it for a known reason; it is not in the mempool
+ *   'maybe'    — anything else; the tx may have been accepted. That includes
+ *                error answers: Base nodes forward txs to the sequencer and pass
+ *                on a failure of that call (e.g. a timeout) like any refusal.
  */
 function sendOutcome(e) {
   for (let c = e, depth = 0; c && depth < 10; c = c.cause, depth++) {
     if (c.name !== 'RpcRequestError') continue;
     if (/already known|already imported|known transaction/i.test(c.details ?? '')) return 'known';
-    // -32603 internal / -32005 limit: often a proxy speaking, not the node.
-    return c.code === -32603 || c.code === -32005 ? 'maybe' : 'rejected';
+    return REFUSAL_CODES.has(c.code) || REFUSALS.test(c.details ?? '') ? 'rejected' : 'maybe';
   }
   return 'maybe';
 }
@@ -126,6 +157,7 @@ export class Relayer {
    * @param {import('./store.js').JsonStore} opts.store { submissions: [] }
    * @param {number} [opts.receiptTimeoutMs] wait per broadcast before bumping fees
    * @param {number} [opts.spentConfirmMs] how long a spent nonce must stay unexplained
+   * @param {number} [opts.reorgConfirmMs] how long a mined claim's receipt must stay missing
    */
   constructor({
     publicClient,
@@ -135,6 +167,7 @@ export class Relayer {
     store,
     receiptTimeoutMs = RECEIPT_TIMEOUT_MS,
     spentConfirmMs = SPENT_CONFIRM_MS,
+    reorgConfirmMs = REORG_CONFIRM_MS,
   }) {
     this.publicClient = publicClient;
     this.walletClient = walletClient;
@@ -143,6 +176,7 @@ export class Relayer {
     this.store = store;
     this.receiptTimeoutMs = receiptTimeoutMs;
     this.spentConfirmMs = spentConfirmMs;
+    this.reorgConfirmMs = reorgConfirmMs;
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
     this.records = new Map();
@@ -157,6 +191,8 @@ export class Relayer {
     this.reconciling = false;
     /** @type {Map<string, number>} id -> when reconcile first saw its nonce spent */
     this.spentSeen = new Map();
+    /** @type {Map<string, number>} id -> when the receipt of a mined claim was first found missing */
+    this.missingSince = new Map();
     this.nonceFloor = { nonce: 0, at: 0 }; // first nonce known to be unspent (see #noteSpent)
 
     if (!Array.isArray(this.store.data.submissions)) this.store.data.submissions = [];
@@ -314,6 +350,14 @@ export class Relayer {
     );
   }
 
+  /**
+   * True if the claim's txs were sent from the current wallet. Ledgers from
+   * older versions don't name the sender; the wallet is assumed unchanged.
+   */
+  #isOurs(rec) {
+    return !rec.sender || rec.sender === this.account?.address;
+  }
+
   /** Settle claims whose tx outcome was not known when the relay stopped waiting. */
   async reconcileAll() {
     if (this.reconciling) return;
@@ -322,9 +366,68 @@ export class Relayer {
       for (const rec of [...this.records.values()]) {
         if (this.#isUnresolved(rec)) await this.reconcile(rec);
       }
+      await this.#confirmMined();
     } finally {
       this.reconciling = false;
     }
+  }
+
+  /** Finalize mined claims that are deep enough; reopen those a reorg removed. */
+  async #confirmMined() {
+    const due = [...this.records.values()].filter((r) => r.state === 'mined' && r.confirmed === false);
+    if (due.length === 0) return;
+    try {
+      const head = await this.publicClient.getBlockNumber();
+      for (const rec of due) {
+        if (head < BigInt(rec.blockNumber ?? 0) + CLAIM_CONFIRMATIONS) continue;
+        const receipt = await this.#findReceipt(rec);
+        if (receipt) {
+          this.missingSince.delete(rec.id);
+          if (receipt.status === 'success' && String(receipt.blockNumber) === rec.blockNumber) {
+            rec.confirmed = true;
+            this.#save();
+          } else {
+            // A reorg moved it to another block, possibly with another outcome.
+            this.#unsettle(rec);
+            this.#finalize(rec, receipt);
+          }
+          continue;
+        }
+        if (!this.missingSince.has(rec.id)) this.missingSince.set(rec.id, Date.now());
+        if (Date.now() - this.missingSince.get(rec.id) < this.reorgConfirmMs) continue;
+        const claimed = await this.#readAirdrop('isClaimed', [rec.nullifier]);
+        this.missingSince.delete(rec.id);
+        if (claimed) {
+          rec.confirmed = true; // the claim stands, so there is nothing to redo
+          this.#save();
+        } else {
+          this.#unsettle(rec);
+          this.nonceFloor = { nonce: 0, at: 0 }; // what we saw mined no longer is
+          this.#markUnknown(rec, 'a chain reorganization removed the mined tx');
+        }
+      }
+    } catch (e) {
+      log('debug', 'confirmation of mined claims postponed', { error: oneLine(e.shortMessage ?? e.message) });
+    }
+  }
+
+  /** Undo #finalize for a claim whose block is no longer on the chain. */
+  #unsettle(rec) {
+    this.gasSpentWei -= this.#gasCost(rec);
+    this.store.data.totalGasSpentWei = this.gasSpentWei.toString();
+    if (rec.askedRecipient) rec.recipient = rec.askedRecipient;
+    Object.assign(rec, {
+      state: 'unknown',
+      openNonce: rec.nonce,
+      confirmed: null,
+      blockNumber: null,
+      minedAt: null,
+      gasUsed: null,
+      effectiveGasPriceWei: null,
+      l1FeeWei: null,
+      askedRecipient: null,
+      note: null,
+    });
   }
 
   async reconcile(rec) {
@@ -332,7 +435,7 @@ export class Relayer {
     try {
       let spent = false;
       if (rec.openNonce != null) {
-        spent = (await this.#txCount('latest')) > Number(rec.openNonce);
+        spent = (await this.#txCount('latest', rec.sender ?? this.account.address)) > Number(rec.openNonce);
       }
       const receipt = await this.#findReceipt(rec);
       const claimed = spent && !receipt ? await this.#readAirdrop('isClaimed', [rec.nullifier]) : null;
@@ -370,11 +473,12 @@ export class Relayer {
   }
 
   /**
-   * Tx count of the relay wallet. Behind a load balancer the answering node may
+   * Tx count of a wallet (default: the relay's). Behind a load balancer the answering node may
    * lag the one that reported our last receipt, so what we saw mined wins.
    */
-  async #txCount(blockTag) {
-    const count = Number(await this.publicClient.getTransactionCount({ address: this.account.address, blockTag }));
+  async #txCount(blockTag, address = this.account.address) {
+    const count = Number(await this.publicClient.getTransactionCount({ address, blockTag }));
+    if (address !== this.account.address) return count;
     const { nonce, at } = this.nonceFloor;
     return Date.now() - at < NONCE_FLOOR_MS ? Math.max(count, nonce) : count;
   }
@@ -533,6 +637,7 @@ export class Relayer {
       nonce: null,
       // Nonce at which a tx for this claim may still land; null if none can.
       openNonce: prev?.openNonce ?? null,
+      sender: prev?.openNonce != null ? (prev.sender ?? null) : null, // wallet that nonce belongs to
       txHashes: prev?.openNonce != null ? [...prev.txHashes] : [], // every tx that may land
       openFees: prev?.openNonce != null ? (prev.openFees ?? null) : null, // fees of the last tx sent at openNonce
       // Whom the carried-over txs pay: a resubmitted proof may name someone else.
@@ -633,13 +738,17 @@ export class Relayer {
    */
   async #unblock() {
     for (;;) {
-      const stuck = [...this.records.values()].filter((r) => r.openNonce != null && this.#isUnresolved(r));
+      const stuck = [...this.records.values()].filter(
+        (r) => r.openNonce != null && this.#isOurs(r) && this.#isUnresolved(r),
+      );
       if (stuck.length === 0) return { blocked: false };
       const mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
-      const next = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
+      const next = Math.max(mined, await rpcRetry(() => this.#txCount('pending'), 'nonce lookup'));
+      // A stuck tx AT the next nonce counts too: the node asked may not know it
+      // (load balancer, no tx pool), but the sequencer would refuse the new claim.
       // Lowest nonce first; if two claims share one, the newer tx is the live one.
       const other = stuck
-        .filter((r) => Number(r.openNonce) >= mined && Number(r.openNonce) < next)
+        .filter((r) => Number(r.openNonce) >= mined && Number(r.openNonce) <= next)
         .reduce((a, r) => (a && Number(a.openNonce) < Number(r.openNonce) ? a : r), null);
       if (!other) return { blocked: false };
 
@@ -679,6 +788,13 @@ export class Relayer {
     // tx is settled, and the isClaimed read below — which MUST come after this
     // one — tells whether it was the claim.
     let nonce = null;
+    if (rec.openNonce != null && !this.#isOurs(rec)) {
+      // Sent from a previous wallet: this one can't replace it at its nonce.
+      const receipt = await this.#findReceipt(rec).catch(() => null);
+      if (receipt?.status === 'success') return this.#finalize(rec, receipt);
+      if (receipt) this.#accountGas(rec, receipt);
+      Object.assign(rec, { openNonce: null, openFees: null, sender: null, txHashes: [] });
+    }
     if (rec.openNonce != null) {
       let mined;
       try {
@@ -803,8 +919,11 @@ export class Relayer {
     }
     this.cachedBalanceWei = balance;
     this.balanceKnown = true;
+    // The HTTP layer checks this too, but the queue may have used up the rest
+    // since. A claim with a tx already out may finish on the reserve.
+    const belowMinimum = rec.openNonce == null && balance < (this.config.minRelayBalanceWei ?? 0n);
     const worstCost = gas * this.#bumpFees(fees0, MAX_FEE_ESCALATIONS).maxFeePerGas;
-    if (balance < worstCost + RESERVE_WEI) {
+    if (belowMinimum || balance < worstCost + RESERVE_WEI) {
       rec.state = 'failed';
       rec.error = 'relay is out of gas — this claim was NOT submitted; donations welcome';
       rec.needsDonations = true;
@@ -863,6 +982,7 @@ export class Relayer {
       rec.rawTx = rawTx;
       rec.nonce = String(nonce);
       rec.openNonce = String(nonce);
+      rec.sender = this.account.address;
       rec.openFees = {
         maxFeePerGas: fees.maxFeePerGas.toString(),
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
@@ -983,27 +1103,35 @@ export class Relayer {
     rec.gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : null;
     rec.effectiveGasPriceWei = receipt.effectiveGasPrice ? receipt.effectiveGasPrice.toString() : null;
     rec.l1FeeWei = receipt.l1Fee ? receipt.l1Fee.toString() : null;
-    const spentWei =
-      BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0) + BigInt(rec.l1FeeWei ?? 0);
+    const spentWei = this.#gasCost(rec);
     this.gasSpentWei += spentWei;
     this.store.data.totalGasSpentWei = this.gasSpentWei.toString();
     return spentWei;
+  }
+
+  #gasCost(rec) {
+    return BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0) + BigInt(rec.l1FeeWei ?? 0);
   }
 
   #finalize(rec, receipt) {
     rec.blockNumber = receipt.blockNumber ? receipt.blockNumber.toString() : null;
     rec.txHash = receipt.transactionHash;
     rec.rawTx = null;
-    if (rec.openNonce != null) this.#noteSpent(rec.openNonce);
+    if (rec.openNonce != null) {
+      if (this.#isOurs(rec)) this.#noteSpent(rec.openNonce);
+      rec.nonce = rec.openNonce; // may have been sent by the attempt this one replaced
+    }
     rec.openNonce = null; // the nonce is spent
     const spentWei = this.#accountGas(rec, receipt);
     if (receipt.status === 'success') {
       rec.state = 'mined';
+      rec.confirmed = false; // until #confirmMined has seen it a few blocks deep
       rec.minedAt = new Date().toISOString();
       rec.error = null;
       const paid = rec.txRecipients?.[receipt.transactionHash];
       if (paid && paid !== rec.recipient) {
         rec.note = `an earlier submission of this claim was mined first, so the tokens went to its recipient ${paid}, not ${rec.recipient}`;
+        rec.askedRecipient = rec.recipient;
         rec.recipient = paid;
       }
       log('info', 'claim mined ✅ 10,000 ZKM minted', {
@@ -1027,7 +1155,8 @@ export class Relayer {
     if (this.records.size <= MAX_PERSISTED_RECORDS) return;
     for (const [id, rec] of this.records) {
       if (this.records.size <= MAX_PERSISTED_RECORDS) break;
-      if (TERMINAL_STATES.has(rec.state) && !(rec.openNonce != null && this.#isUnresolved(rec))) {
+      const unsettled = (rec.openNonce != null && this.#isUnresolved(rec)) || (rec.state === 'mined' && rec.confirmed === false);
+      if (TERMINAL_STATES.has(rec.state) && !unsettled) {
         if (this.byNullifier.get(rec.nullifier) === id) this.byNullifier.delete(rec.nullifier);
         this.records.delete(id);
       }

@@ -14,6 +14,8 @@
 // - Internal transfers (smart-contract wallets, contracts pushing ETH) are not
 //   visible in block tx lists; such donations are reflected in the balance
 //   but not attributed in this ledger.
+// - Transfers below minValueWei are not listed (they still count toward the
+//   balance): dust is nearly free to send, and every entry is kept forever.
 // - A donation is confirmed only if its receipt still exists once it is deep
 //   enough. One that a reorg removed for good is dropped from the ledger.
 
@@ -38,16 +40,18 @@ export class DonationTracker {
    * @param {import('./store.js').JsonStore} opts.store  { donations: [] }
    * @param {number} opts.confirmations blocks before a donation is confirmed
    * @param {bigint|null} opts.scanFrom backfill from this block (null = live only)
+   * @param {bigint} [opts.minValueWei] smallest transfer worth listing
    * @param {number} [opts.dropMissingMs] how long a receipt must stay missing before its donation is dropped
    * @param {boolean} opts.dryRun true in DRY_RUN: the wallet is a throwaway, donations are "not accepted"
    */
-  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, dryRun = false, dropMissingMs = DROP_MISSING_MS, log: logFn }) {
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, minValueWei = 1n, dryRun = false, dropMissingMs = DROP_MISSING_MS, log: logFn }) {
     this.publicClient = publicClient;
     this.relayAddress = relayAddress;
     this.dryRun = dryRun;
     this.store = store;
     this.confirmations = confirmations;
     this.scanFrom = scanFrom;
+    this.minValueWei = minValueWei;
     this.log = logFn;
     this.timer = null;
     this.dropMissingMs = dropMissingMs;
@@ -203,7 +207,7 @@ export class DonationTracker {
     const block = await this.publicClient.getBlock({ blockNumber, includeTransactions: true });
     const found = [];
     for (const tx of block.transactions) {
-      if (tx.to?.toLowerCase() !== relay || tx.from.toLowerCase() === relay || tx.value <= 0n) continue;
+      if (tx.to?.toLowerCase() !== relay || tx.from.toLowerCase() === relay || tx.value <= 0n || tx.value < this.minValueWei) continue;
       if (this.seenTxHashes.has(tx.hash)) continue; // recorded by a previous run/rescan
       // Being in a block does not mean the ETH arrived: Base includes L1
       // deposits that FAILED, with whatever value their sender made up.

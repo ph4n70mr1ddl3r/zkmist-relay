@@ -109,7 +109,7 @@ export function loadConfig(env = process.env) {
   }
 
   let donationScanFrom = null;
-  if (env.DONATION_SCAN_FROM) {
+  if (env.DONATION_SCAN_FROM?.trim()) { // blank = unset; BigInt(' ') would be block 0
     try {
       donationScanFrom = BigInt(String(env.DONATION_SCAN_FROM).trim());
     } catch {
@@ -135,6 +135,7 @@ export function loadConfig(env = process.env) {
     trustProxy: boolEnv(env, 'TRUST_PROXY', false),
     donationConfirmations: intEnv(env, 'DONATION_CONFIRMATIONS', 8, { min: 1, max: 1000 }),
     donationScanFrom,
+    minDonationWei: ethEnv(env, 'MIN_DONATION_ETH', '0.00001'),
     dataDir: env.DATA_DIR || './data',
     logLevel: env.LOG_LEVEL || 'info',
   };

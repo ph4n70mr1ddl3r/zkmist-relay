@@ -39,7 +39,7 @@ Claimant (local)                    This relay                          Base mai
   │ zkmist prove  →  proof.json       │                                    │
   │  (recipient bound in ZK proof)    │                                    │
   │  POST /api/claim ───────────────▶ │ validate (CLI-mirroring)           │
-  │                                   │ eth_call simulation (free)         │
+  │                                   │ gas simulation (free)              │
   │                                   │ queue → sign → broadcast ────────▶ │ claim() — relay pays gas
   │  ◀── {id, statusUrl} ──────────── │                                    │ mints 10,000 ZKM → recipient
   │  GET /api/claim/:id  … mined ✅    │                                    │
@@ -79,7 +79,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `GET /` | Human landing page (HTML) or JSON index |
 | `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
-| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy` |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is ~10 blocks deep; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
@@ -108,7 +108,8 @@ claimed / window closed · `422` proof rejected by on-chain simulation ·
 Send **native ETH on Base** to the relay wallet address (see `GET /api/donate`). That wallet *is*
 the gas payer, so donations directly fund free claims. Plain ETH transfers only:
 
-- ✅ direct transfers from a regular wallet, any amount ≥ 1 wei — recorded in `/api/donors`
+- ✅ direct transfers from a regular wallet, any amount — recorded in `/api/donors` from
+  `MIN_DONATION_ETH` up (smaller ones still fund claims)
 - ✅ ETH from smart-contract wallets (e.g. Coinbase Smart Wallet, Safe) or other contracts funds claims
   too, but arrives as an internal transfer: it shows in the balance, **not** in `/api/donors`
 - ⚠️ **ERC-20s cannot pay gas** — tokens sent to the relay wallet are *not* usable and *not* auto-tracked
@@ -142,13 +143,14 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `RELAY_PRIVATE_KEY` | — | Relay gas wallet key (= donation address). Required unless `DRY_RUN=1` |
 | `BASE_RPC_URL` | `https://mainnet.base.org` | Base RPC. Prefer your own/private node |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | HTTP bind |
-| `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint. This much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
+| `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint, also those already queued. About this much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
 | `MAX_FEE_GWEI` | `0.5` | Most the relay will pay per gas. Above it, claims are refused (`503`) until fees drop; fee bumps never exceed it |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network. Requests the relay itself can't serve (`503`, full queue) don't count, up to 10× the limit |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Covers at most ~19 blocks/s (a day of Base takes 40+ minutes), so start at your wallet's first donation, not earlier |
+| `MIN_DONATION_ETH` | `0.00001` | Smallest transfer listed in `/api/donors`. Keeps dust spam from growing the ledger forever |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
 | `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
 | `LOG_LEVEL` | `info` | `debug`…`error` |
@@ -156,8 +158,8 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 ### Operations runbook
 
 - **Fund it**: send Base ETH to the relay address. A claim uses ~404k gas: ≈ 0.000003 ETH
-  at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. Only the balance *above* `MIN_RELAY_BALANCE_ETH` is
-  spendable on new claims. `GET /api/status → relay.balanceEth` /
+  at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. No new claim is sent
+  while the balance is below `MIN_RELAY_BALANCE_ETH`. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge.
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
   re-checked every 30s and become `mined` or `failed` once their tx can be settled; `failed` with "out of gas" means: ask for donations.
@@ -170,7 +172,9 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   until that nonce is spent, so a claim is never mined twice.
 - **Sweep / rotate key**: the wallet is a plain EOA — `cast send` from it to move ETH (stop the
   relay first so nothing is mid-flight). ERC-20s mistakenly sent there must be swept manually
-  (`cast send <token> "transfer(address,uint256)" …`).
+  (`cast send <token> "transfer(address,uint256)" …`). You can keep `DATA_DIR` when rotating: claims
+  still `unknown` from the old wallet are resubmitted from the new one. The exception is a ledger last
+  written by a version that did not record the sending wallet: let its `unknown` claims settle first.
 - **Deploy hardening**: run behind nginx/Caddy with TLS; set `TRUST_PROXY=1`; point
   `BASE_RPC_URL` at a node you control; put the key in a secrets manager, not a plaintext `.env`,
   if your threat model requires it.
@@ -209,6 +213,6 @@ donation endpoints.
 
 ## License
 
-MIT. Links to the upstream ZKMist project: [README](https://github.com/ph4n70mr1ddl3r/zkmist) ·
+[MIT](LICENSE). Links to the upstream ZKMist project: [README](https://github.com/ph4n70mr1ddl3r/zkmist) ·
 [Claiming guide](https://github.com/ph4n70mr1ddl3r/zkmist/blob/master/CLAIMING_GUIDE.md) ·
 [BitcoinTalk [ANN]](https://bitcointalk.org/index.php?topic=5602128)

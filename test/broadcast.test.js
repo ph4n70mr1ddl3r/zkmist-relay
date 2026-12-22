@@ -628,3 +628,213 @@ test('resubmitted with another recipient, but the original tx lands: the real re
   assert.equal(again.recipient, CLAIM.recipient);
   assert.match(again.note, /0x3333/);
 });
+
+// ── refusals vs. unclear answers, invisible stuck txs, key rotation, reorgs ──
+
+for (const message of ['context deadline exceeded', '502 Bad Gateway', 'over rate limit']) {
+  test(`"${message}" passed on by the node is not a refusal — the tx is tracked and found`, async () => {
+    const { relayer, chain } = setup({
+      send: async () => {
+        throw rpcError(message);
+      },
+      publicClient: { getTransactionReceipt: async ({ hash }) => receipt(hash) },
+    });
+    const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+    assert.equal(rec.state, 'mined', rec.error);
+    assert.equal(rec.txHash, keccak256(chain.sent[0]));
+    assert.equal(relayer.stats().gasSpentWei, '4040000');
+  });
+}
+
+test('known refusals still fail the claim at once', async () => {
+  for (const message of [
+    'nonce too low: next nonce 6, tx nonce 5',
+    'transaction underpriced',
+    'max fee per gas less than block base fee',
+    'intrinsic gas too low',
+    'exceeds block gas limit',
+    'txpool is full',
+  ]) {
+    const { relayer, chain } = setup({
+      send: async () => {
+        throw rpcError(message);
+      },
+    });
+    const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+    assert.equal(rec.state, 'failed', message);
+    assert.equal(rec.openNonce, null, message);
+    assert.equal(chain.sent.length, 1, message);
+  }
+});
+
+test('after an unclear answer, a resubmission replaces the tx instead of joining it', async () => {
+  let first = true;
+  const { relayer, chain } = setup({
+    send: async () => {
+      if (first) {
+        first = false;
+        throw rpcError('context deadline exceeded');
+      }
+    },
+  });
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.deepEqual(nonces(chain), [5]);
+});
+
+test('a stuck tx the node does not count as pending is still re-priced first', async () => {
+  const m = market();
+  // This node never sees the mempool: its pending count is the mined count.
+  const count = m.relayer.publicClient.getTransactionCount;
+  m.relayer.publicClient.getTransactionCount = (args) => count({ ...args, blockTag: 'latest' });
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  assert.equal(a.state, 'unknown');
+  m.base = 100_000_000n;
+  m.paused = false;
+  const b = await settled(m.add(OTHER));
+  assert.equal(b.state, 'mined', b.error);
+  assert.equal(a.state, 'mined', a.error);
+  assert.deepEqual(nonces(m.chain), [5, 6]);
+});
+
+const OLD_WALLET = '0x' + '99'.repeat(20);
+const fromOldWallet = (extra = {}) => ({
+  id: 'old', state: 'unknown', ...CLAIM, calldata: '0xdead', sender: OLD_WALLET,
+  nonce: '500', openNonce: '500', txHash: '0x' + 'aa'.repeat(32), txHashes: ['0x' + 'aa'.repeat(32)], ...extra,
+});
+/** Tx counts for both wallets, whichever is asked for. */
+const twoWallets = (oldCount) => ({
+  getTransactionCount: async ({ address }) => (address === OLD_WALLET ? oldCount : 5),
+});
+
+test('key rotation: a claim sent from the old wallet is resubmitted at a nonce of the new one', async () => {
+  const { relayer, chain } = setup({ submissions: [fromOldWallet()], publicClient: twoWallets(500) });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.deepEqual(nonces(chain), [5]);
+  assert.equal(rec.sender, ACCOUNT.address);
+  assert.equal(rec.openNonce, '5');
+});
+
+test("key rotation: the old wallet's tx is recognized if it landed, and never blocks new claims", async () => {
+  const landed = setup({
+    submissions: [fromOldWallet()],
+    publicClient: { ...twoWallets(501), getTransactionReceipt: async ({ hash }) => receipt(hash) },
+  });
+  const rec = await settled(landed.relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined');
+  assert.equal(landed.chain.sent.length, 0);
+  assert.equal(landed.relayer.nonceFloor.nonce, 0, "the old wallet's nonce says nothing about the new one's");
+
+  const open = setup({ submissions: [fromOldWallet({ openNonce: '5' })], publicClient: twoWallets(5) });
+  await settled(open.relayer.enqueue(OTHER, '0xbb', SIM));
+  assert.ok(open.chain.sent.length > 0);
+  for (const raw of open.chain.sent) assert.equal(parseTransaction(raw).data, '0xbb');
+});
+
+test("key rotation: an unknown claim is settled by the old wallet's nonce, not the new one's", async () => {
+  let oldCount = 500;
+  const { relayer } = setup({
+    submissions: [fromOldWallet({ openNonce: '3' })],
+    publicClient: { getTransactionCount: async ({ address }) => (address === OLD_WALLET ? oldCount : 5) },
+  });
+  oldCount = 3;
+  const rec = relayer.getRecord('old');
+  const twice = async () => {
+    await relayer.reconcile(rec);
+    await new Promise((r) => setTimeout(r, 40));
+    await relayer.reconcile(rec);
+  };
+  await twice();
+  assert.equal(rec.state, 'unknown');
+  oldCount = 4;
+  await twice();
+  assert.equal(rec.state, 'failed');
+});
+
+/** One claim mined in block 1, on a chain whose head and receipts can change. */
+async function minedOnce() {
+  const c = { head: 1n, receipt };
+  const s = setup({
+    publicClient: {
+      getBlockNumber: async () => c.head,
+      getTransactionReceipt: async ({ hash }) => {
+        const r = c.receipt(hash);
+        if (!r) throw new TransactionReceiptNotFoundError({ hash });
+        return r;
+      },
+    },
+  });
+  s.relayer.reorgConfirmMs = 30;
+  const rec = await settled(s.relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined');
+  assert.equal(rec.confirmed, false);
+  return { ...s, c, rec };
+}
+
+test('a mined claim is confirmed once its block is deep enough', async () => {
+  const { relayer, c, rec } = await minedOnce();
+  c.head = 10n;
+  await relayer.reconcileAll();
+  assert.equal(rec.confirmed, false);
+  c.head = 11n;
+  await relayer.reconcileAll();
+  assert.equal(rec.confirmed, true);
+});
+
+test('a reorg that removes a mined claim reopens it: gas is un-counted and it can be resubmitted', async () => {
+  const { relayer, chain, c, rec } = await minedOnce();
+  c.head = 50n;
+  c.receipt = () => null;
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'mined', 'one missing receipt may just be a lagging node');
+  await new Promise((r) => setTimeout(r, 40));
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'unknown');
+  assert.equal(rec.openNonce, '5');
+  assert.equal(relayer.stats().gasSpentWei, '0');
+
+  c.receipt = receipt;
+  const again = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(again.state, 'mined', again.error);
+  assert.deepEqual(nonces(chain), [5]);
+  assert.equal(relayer.stats().gasSpentWei, '4040000');
+});
+
+test('a reorg that moves a mined claim is followed, and a claim that stands is left alone', async () => {
+  const moved = await minedOnce();
+  moved.c.head = 50n;
+  moved.c.receipt = (hash) => ({ ...receipt(hash), blockNumber: 45n });
+  await moved.relayer.reconcileAll();
+  assert.equal(moved.rec.state, 'mined');
+  assert.equal(moved.rec.blockNumber, '45');
+  assert.equal(moved.rec.confirmed, false, 'counts from the new block');
+  assert.equal(moved.relayer.stats().gasSpentWei, '4040000');
+
+  const stands = await minedOnce();
+  stands.c.head = 50n;
+  stands.c.receipt = () => null;
+  stands.chain.claimed = true;
+  await stands.relayer.reconcileAll();
+  await new Promise((r) => setTimeout(r, 40));
+  await stands.relayer.reconcileAll();
+  assert.equal(stands.rec.state, 'mined');
+});
+
+test('new claims stop at the minimum balance; a claim with a tx already out may finish', async () => {
+  let balance = 10n ** 18n;
+  const { relayer, chain } = setup({
+    config: { minRelayBalanceWei: 10n ** 17n },
+    publicClient: { getBalance: async () => balance },
+  });
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  balance = 10n ** 17n - 1n;
+  const sent = chain.sent.length;
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.ok(chain.sent.length > sent, 'the open tx is still replaced');
+
+  const fresh = setup({ config: { minRelayBalanceWei: 10n ** 17n }, publicClient: { getBalance: async () => balance } });
+  const rec = await settled(fresh.relayer.enqueue(OTHER, '0xdead', SIM));
+  assert.equal(rec.needsDonations, true);
+  assert.equal(fresh.chain.sent.length, 0);
+});

@@ -122,3 +122,14 @@ test('MAX_FEE_GWEI: defaults to 0.5, rejects zero and garbage', () => {
   assert.equal(load('2'), 2_000_000_000n);
   for (const bad of ['0', '-1', 'lots']) assert.throws(() => load(bad), /Invalid MAX_FEE_GWEI/, bad);
 });
+
+test('a blank DONATION_SCAN_FROM means unset, not block 0', () => {
+  const load = (DONATION_SCAN_FROM) => {
+    let cfg;
+    captureConsoleLogs(() => (cfg = loadConfig({ DRY_RUN: '1', DONATION_SCAN_FROM })));
+    return cfg.donationScanFrom;
+  };
+  assert.equal(load('  '), null);
+  assert.equal(load('0'), 0n);
+  assert.equal(load(' 42 '), 42n);
+});

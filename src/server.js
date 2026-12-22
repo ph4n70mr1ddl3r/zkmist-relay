@@ -66,6 +66,7 @@ const tracker = new DonationTracker({
   store: donationsStore,
   confirmations: config.donationConfirmations,
   scanFrom: config.donationScanFrom,
+  minValueWei: config.minDonationWei,
   dryRun: config.dryRun,
   log,
 });
@@ -741,7 +742,7 @@ const server = http.createServer(async (req, res) => {
           howTo: ended ? ['The airdrop has ended — please do not send donations; they can no longer fund any claim.'] : [
             'Send native ETH on Base to donationAddress — no permission needed.',
             'The relay wallet pays claim gas directly from its balance; your donation funds free claims.',
-            'Direct transfers are listed in GET /api/donors with their tx hash. ETH sent by a smart-contract wallet or another contract counts toward the balance, but is not listed there.',
+            `Direct transfers of at least ${formatEther(config.minDonationWei)} ETH are listed in GET /api/donors with their tx hash. ETH sent by a smart-contract wallet or another contract counts toward the balance, but is not listed there.`,
           ],
           notes: [
             'Native ETH only — ERC-20 tokens sent here cannot pay gas and will not be auto-tracked.',
@@ -783,6 +784,8 @@ const server = http.createServer(async (req, res) => {
         send(res, 200, {
           id: rec.id,
           state: rec.state,
+          // false while a chain reorganization could still undo a mined claim
+          ...(rec.state === 'mined' ? { confirmed: rec.confirmed !== false } : {}),
           nullifier: rec.nullifier,
           recipient: rec.recipient,
           claimAmountWei: CLAIM_AMOUNT_WEI.toString(),
