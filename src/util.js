@@ -1,6 +1,6 @@
 // Small shared utilities: bigint-safe JSON, logging, HTTP helpers.
 
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 /** Convert bigints (and nested values) to JSON-safe structures. */
 export function jsonSafe(value) {
@@ -15,7 +15,7 @@ export function jsonSafe(value) {
   return value;
 }
 
-const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
+export const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 let minLevel = LEVELS.info;
 
 export function setLogLevel(level) {
@@ -116,11 +116,13 @@ export function rateLimitKey(ip) {
  * those). Used to gate X-Forwarded-For trust: XFF is honored only when the
  * request actually arrives FROM the proxy, so a client with direct access
  * cannot forge its own XFF header to rotate rate-limit keys.
+ * `trusted` (see parseProxyList) adds proxies at other addresses.
  */
-export function isProxyPeer(remoteAddress) {
+export function isProxyPeer(remoteAddress, trusted = null) {
   if (typeof remoteAddress !== 'string' || remoteAddress.length === 0) return false;
   let host = remoteAddress.trim().toLowerCase();
   if (host.startsWith('::ffff:')) host = host.slice('::ffff:'.length); // IPv6-mapped IPv4
+  if (trusted && isIP(host) && trusted.check(host, `ipv${isIP(host)}`)) return true;
   if (host === '::1') return true; // IPv6 loopback
   if (/^127\.\d+\.\d+\.\d+$/.test(host)) return true; // IPv4 loopback
   if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true; // RFC1918 10/8
@@ -135,6 +137,24 @@ export function isProxyPeer(remoteAddress) {
   if (host.startsWith('fc') || host.startsWith('fd')) return true; // IPv6 ULA fc00::/7
   if (/^fe[89ab]/.test(host)) return true; // IPv6 link-local fe80::/10
   return false;
+}
+
+/** Comma-separated IPs and CIDR ranges → BlockList; null if empty. Throws on anything else. */
+export function parseProxyList(raw) {
+  const entries = (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (entries.length === 0) return null;
+  const list = new BlockList();
+  for (const entry of entries) {
+    const [ip, prefix, ...rest] = entry.split('/');
+    const version = isIP(ip);
+    const bits = prefix === undefined ? (version === 6 ? 128 : 32) : /^\d{1,3}$/.test(prefix) ? Number(prefix) : NaN;
+    // A /0 would let every client choose its own rate-limit key.
+    if (!version || rest.length > 0 || !(bits >= 1 && bits <= (version === 6 ? 128 : 32))) {
+      throw new Error(`"${entry.slice(0, 60)}" is not an IP address or CIDR range`);
+    }
+    list.addSubnet(ip, bits, `ipv${version}`);
+  }
+  return list;
 }
 
 /** An error whose status, message and extra fields are meant for the client. */

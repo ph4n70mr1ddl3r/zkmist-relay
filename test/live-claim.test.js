@@ -75,6 +75,7 @@ function startNode() {
           }
         : null,
   };
+  node.methods = methods; // tests may replace answers
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -226,14 +227,83 @@ test('a second copy on a busy port exits without re-sending the running copy\'s 
 test('a fatal startup error does not leak the RPC key', async () => {
   const proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
     cwd: os.tmpdir(),
-    env: { PATH: process.env.PATH, DRY_RUN: '1', BASE_RPC_URL: 'http://127.0.0.1:9/v3/SECRETKEY' },
+    env: { PATH: process.env.PATH, DRY_RUN: '1', BASE_RPC_URL: 'htps://rpc.example/v3/SECRETKEY' },
   });
   let log = '';
   proc.stdout.on('data', (c) => (log += c));
   proc.stderr.on('data', (c) => (log += c));
   assert.equal(await new Promise((r) => proc.on('close', r)), 1);
-  assert.ok(log.includes('fatal startup error'), log);
+  assert.ok(log.includes('BASE_RPC_URL'), log);
   assert.ok(!log.includes('SECRETKEY'), log);
+});
+
+test('an RPC that is down at startup is waited out; the key stays out of the logs', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  node.down.add('eth_chainId');
+  const booting = boot(t, node, { BASE_RPC_URL: `http://127.0.0.1:${node.port}/v3/SECRETKEY` });
+  let calls = 0;
+  node.onCall = async () => void calls++;
+  await until(async () => calls >= 3, () => 'first attempt'); // viem's own retries
+  node.down.clear();
+  const relay = await booting;
+  assert.match(relay.log, /the RPC does not answer/);
+  assert.ok(!relay.log.includes('SECRETKEY'), relay.log);
+});
+
+test('while waiting for the RPC at startup, SIGTERM still ends the relay', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  node.down.add('eth_chainId');
+  const relay = {};
+  const booting = boot(t, node, {}, relay).catch(() => {});
+  await until(async () => relay.log.includes('the RPC does not answer'), () => 'retry');
+  relay.proc.kill('SIGTERM');
+  assert.equal(await relay.exited, 0);
+  relay.gone = true;
+  await booting;
+});
+
+for (const [what, answers] of [
+  ['another chain', { eth_chainId: () => toHex(1) }],
+  ['another Merkle root', { eth_call: () => word(5n) }],
+  ['no contract at the address', { eth_call: () => '0x' }],
+]) {
+  test(`startup exits at once if the RPC serves ${what}`, { timeout: 30_000 }, async (t) => {
+    const node = await startNode();
+    Object.assign(node.methods, answers);
+    const relay = {};
+    const booting = boot(t, node, {}, relay).catch(() => {});
+    await until(async () => relay.exited, () => 'spawn');
+    assert.equal(await relay.exited, 1);
+    assert.match(relay.log, /fatal startup error/);
+    assert.doesNotMatch(relay.log, /does not answer/);
+    relay.gone = true;
+    await booting;
+  });
+}
+
+test('a proxy on a public address: warned about, and trusted once listed in TRUSTED_PROXIES', { timeout: 30_000 }, async (t) => {
+  // Makes every connection seem to come from 203.0.113.7.
+  const preload = `import net from 'node:net';
+    const { emit } = net.Server.prototype;
+    net.Server.prototype.emit = function (ev, sock, ...rest) {
+      if (ev === 'connection') Object.defineProperty(sock, 'remoteAddress', { get: () => '203.0.113.7' });
+      return emit.call(this, ev, sock, ...rest);
+    };`;
+  const env = { TRUST_PROXY: '1', RATE_MAX: '2', NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(preload)}` };
+  const run = async (extra) => {
+    const relay = await boot(t, await startNode(), { ...env, ...extra });
+    const codes = [];
+    for (let i = 1; i <= 4; i++) {
+      const headers = { 'X-Forwarded-For': `198.51.100.${i}` };
+      codes.push((await fetch(relay.url('/api/claim'), { method: 'POST', headers, body: '{}' })).status);
+    }
+    return { codes, warnings: relay.log.split('add its address to TRUSTED_PROXIES').length - 1, log: relay.log };
+  };
+  const unknown = await run({});
+  assert.deepEqual([unknown.codes, unknown.warnings], [[400, 400, 429, 429], 1]);
+  assert.ok(!unknown.log.includes('203.0.113.7') && !unknown.log.includes('198.51.100.'), 'no IPs in the logs');
+  const listed = await run({ TRUSTED_PROXIES: '203.0.113.0/24' });
+  assert.deepEqual([listed.codes, listed.warnings], [[400, 400, 400, 400], 0]);
 });
 
 test('the documented claim command posts the newest proof file', () => {
@@ -258,10 +328,10 @@ test('the documented claim command posts the newest proof file', () => {
 });
 
 /** Boot the real server in its own data dir; everything is cleaned up after the test. */
-async function boot(t, node, env = {}) {
+async function boot(t, node, env = {}, relay = {}) {
   const port = await freePort();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-boot-'));
-  const relay = { port, dataDir, log: '', url: (p) => `http://127.0.0.1:${port}${p}` };
+  Object.assign(relay, { port, dataDir, log: '', url: (p) => `http://127.0.0.1:${port}${p}` });
   relay.proc = spawn(process.execPath, [path.join(ROOT, 'src/server.js')], {
     cwd: dataDir,
     env: {
@@ -279,7 +349,7 @@ async function boot(t, node, env = {}) {
     node.server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
-  await until(async () => (await fetch(relay.url('/health'))).ok, () => 'server start\n' + relay.log);
+  await until(async () => relay.gone || (await fetch(relay.url('/health'))).ok, () => 'server start\n' + relay.log);
   return relay;
 }
 

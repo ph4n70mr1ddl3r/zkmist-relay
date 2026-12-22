@@ -133,3 +133,25 @@ test('a blank DONATION_SCAN_FROM means unset, not block 0', () => {
   assert.equal(load('0'), 0n);
   assert.equal(load(' 42 '), 42n);
 });
+
+test('LOG_LEVEL, BASE_RPC_URL and TRUSTED_PROXIES: typos refuse to start, and the URL is not echoed', () => {
+  const load = (env) => {
+    let cfg;
+    captureConsoleLogs(() => (cfg = loadConfig({ DRY_RUN: '1', ...env })));
+    return cfg;
+  };
+  assert.equal(load({}).logLevel, 'info');
+  assert.equal(load({ LOG_LEVEL: ' WARN ' }).logLevel, 'warn');
+  for (const bad of ['verbose', 'toString']) assert.throws(() => load({ LOG_LEVEL: bad }), /Invalid LOG_LEVEL/);
+
+  assert.equal(load({}).rpcUrl, 'https://mainnet.base.org');
+  assert.equal(load({ BASE_RPC_URL: ' http://127.0.0.1:8545 ' }).rpcUrl, 'http://127.0.0.1:8545');
+  for (const bad of ['rpc.example/SECRET', 'wss://rpc.example/SECRET']) {
+    assert.throws(() => load({ BASE_RPC_URL: bad }), (e) => /Invalid BASE_RPC_URL/.test(e.message) && !e.message.includes('SECRET'));
+  }
+
+  assert.equal(load({ TRUSTED_PROXIES: ' ' }).trustedProxies, null);
+  assert.throws(() => load({ TRUSTED_PROXIES: 'proxy.example' }), /Invalid TRUSTED_PROXIES/);
+  const lines = captureConsoleLogs(() => loadConfig({ DRY_RUN: '1', TRUSTED_PROXIES: '203.0.113.7' }));
+  assert.ok(lines.some((l) => l.includes('no effect')), 'set without TRUST_PROXY');
+});

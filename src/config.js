@@ -2,7 +2,7 @@
 
 import { parseEther, parseGwei } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { log, oneLine } from './util.js';
+import { LEVELS, log, oneLine, parseProxyList } from './util.js';
 
 /**
  * Load .env if present (native since Node 20.12/21.7 — real env vars win).
@@ -88,6 +88,34 @@ function gweiEnv(env, name, def) {
   return wei;
 }
 
+/** RPC endpoint. A typo must fail here: at startup it would look like an outage and be retried forever. */
+function rpcUrlEnv(env) {
+  const raw = env.BASE_RPC_URL?.trim() || 'https://mainnet.base.org';
+  let protocol = null;
+  try {
+    ({ protocol } = new URL(raw));
+  } catch { /* reported below */ }
+  // The value is not echoed: it may contain an API key.
+  if (protocol !== 'http:' && protocol !== 'https:') throw new Error('Invalid BASE_RPC_URL (expected an http:// or https:// URL)');
+  return raw;
+}
+
+function logLevelEnv(env) {
+  const level = env.LOG_LEVEL?.trim().toLowerCase() || 'info';
+  if (!Object.hasOwn(LEVELS, level)) {
+    throw new Error(`Invalid LOG_LEVEL=${env.LOG_LEVEL} (expected ${Object.keys(LEVELS).join(', ')})`);
+  }
+  return level;
+}
+
+function trustedProxiesEnv(env) {
+  try {
+    return parseProxyList(env.TRUSTED_PROXIES);
+  } catch (e) {
+    throw new Error(`Invalid TRUSTED_PROXIES: ${e.message}`);
+  }
+}
+
 export function loadConfig(env = process.env) {
   const dryRun = boolEnv(env, 'DRY_RUN', false);
 
@@ -124,7 +152,7 @@ export function loadConfig(env = process.env) {
     dryRun,
     account, // viem LocalAccount or null
     relayAddress, // checksummed donation/gas address or null
-    rpcUrl: env.BASE_RPC_URL || 'https://mainnet.base.org',
+    rpcUrl: rpcUrlEnv(env),
     host: env.HOST || '127.0.0.1',
     port: intEnv(env, 'PORT', 8080, { min: 1, max: 65535 }),
     minRelayBalanceWei: ethEnv(env, 'MIN_RELAY_BALANCE_ETH', '0.001'),
@@ -133,11 +161,12 @@ export function loadConfig(env = process.env) {
     rateWindowMs: intEnv(env, 'RATE_WINDOW_MIN', 60, { min: 1, max: 60 * 24 * 30 }) * 60_000,
     rateMax: intEnv(env, 'RATE_MAX', 5, { min: 1, max: 10_000 }),
     trustProxy: boolEnv(env, 'TRUST_PROXY', false),
+    trustedProxies: trustedProxiesEnv(env), // BlockList or null
     donationConfirmations: intEnv(env, 'DONATION_CONFIRMATIONS', 8, { min: 1, max: 1000 }),
     donationScanFrom,
     minDonationWei: ethEnv(env, 'MIN_DONATION_ETH', '0.00001'),
     dataDir: env.DATA_DIR || './data',
-    logLevel: env.LOG_LEVEL || 'info',
+    logLevel: logLevelEnv(env),
   };
 
   if (config.trustProxy) {
@@ -147,6 +176,8 @@ export function loadConfig(env = process.env) {
         '(nginx: proxy_set_header X-Forwarded-For $remote_addr;). Requests without a usable IP in that header share ' +
         'one fallback bucket with a proportionally larger budget.'
     );
+  } else if (config.trustedProxies) {
+    log('warn', 'TRUSTED_PROXIES has no effect while TRUST_PROXY is off');
   }
 
   log('info', 'config loaded', {

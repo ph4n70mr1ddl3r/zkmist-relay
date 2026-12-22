@@ -1125,3 +1125,76 @@ test('idle retry sends nothing for a claim that landed another way or whose wind
     assert.equal(m.relayer.busy, false);
   }
 });
+
+// ── after the claim window has closed ──
+
+for (const [claimed, message] of [[false, /window closed/], [true, /another route/]]) {
+  test(`a stuck claim is settled once the claim window has closed (claimed elsewhere: ${claimed})`, async () => {
+    const m = market();
+    m.paused = true;
+    const a = await settled(m.add(CLAIM));
+    await m.relayer.reconcileAll();
+    assert.equal(a.state, 'unknown', 'still open: it may land');
+    m.open = false;
+    if (claimed) m.claimed.add(CLAIM.nullifier);
+    await m.relayer.reconcileAll();
+    assert.equal(a.state, 'unknown', 'a single look may be a lagging node');
+    await pause(40);
+    await m.relayer.reconcileAll();
+    assert.equal(a.state, 'failed');
+    assert.match(a.error, message);
+    const sent = m.chain.sent.length;
+    await m.relayer.retryStuck();
+    assert.deepEqual([a.state, m.chain.sent.length], ['failed', sent]);
+    assert.match(a.error, message);
+
+    m.paused = false; // its receipt turns up after all
+    await m.relayer.reconcileAll();
+    assert.equal(a.state, 'mined');
+    assert.equal(a.error, null);
+  });
+}
+
+test('an RPC failure never settles a claim as closed', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  const { readContract } = m.relayer.publicClient;
+  m.relayer.publicClient.readContract = async (q) => (q.functionName === 'isClaimed' ? outage() : readContract(q));
+  m.open = false;
+  await m.relayer.reconcileAll();
+  await pause(40);
+  await m.relayer.reconcileAll();
+  assert.equal(a.state, 'unknown');
+});
+
+// ── proof data on disk ──
+
+test('the proof is kept only while it may still have to be sent', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  assert.deepEqual([a.state, a.calldata], ['unknown', '0xaa'], 'may be re-sent');
+  const again = m.add(CLAIM, '0xbb');
+  assert.equal(a.calldata, null, 'its replacement has its own copy');
+  m.paused = false;
+  await settled(again);
+  assert.deepEqual([again.state, again.calldata], ['mined', '0xbb'], 'a reorg could still undo it');
+  m.relayer.publicClient.getBlockNumber = async () => 100n;
+  m.relayer.confirmMs = 0;
+  await m.relayer.reconcileAll();
+  assert.deepEqual([again.confirmed, again.calldata], [true, null]);
+
+  m.open = false;
+  const refused = await settled(m.add(OTHER));
+  assert.deepEqual([refused.state, refused.openNonce, refused.calldata], ['failed', null, null]);
+  assert.ok(m.store.data.submissions.every((r) => r.calldata === null));
+});
+
+test('starting the relay removes proof data an older version kept', (t) => {
+  t.mock.method(globalThis, 'setInterval', () => ({}));
+  const { relayer, store } = setup({ submissions: [saved('a', 'failed'), saved('b', 'mined', { confirmed: true })] });
+  assert.equal(store.data.submissions[0].calldata, '0xdead', 'not before start(): another copy may own the ledger');
+  relayer.start();
+  assert.deepEqual(store.data.submissions.map((r) => r.calldata), [null, null]);
+});

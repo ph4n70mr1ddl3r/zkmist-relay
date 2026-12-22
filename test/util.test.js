@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HttpRequestError } from 'viem';
-import { clientIpFromXff, errorResponse, httpError, isProxyPeer, oneLine, rateLimitKey } from '../src/util.js';
+import { clientIpFromXff, errorResponse, httpError, isProxyPeer, oneLine, parseProxyList, rateLimitKey } from '../src/util.js';
 
 test('oneLine strips viem JSON-RPC request bodies (may embed claim calldata)', () => {
   const msg = [
@@ -125,5 +125,19 @@ test('errorResponse: only httpError messages reach clients, never those of viem 
   assert.equal(leaky.status, 502);
   for (const e of [leaky, new Error('boom'), null]) {
     assert.deepEqual(errorResponse(e), { status: 500, payload: { error: 'internal error' } });
+  }
+});
+
+test('parseProxyList: IPs and CIDR ranges of both families; anything else is refused', () => {
+  const trusted = parseProxyList(' 203.0.113.7, 100.64.0.0/10 ,2001:db8::/32,');
+  for (const ip of ['203.0.113.7', '::ffff:203.0.113.7', '100.64.0.9', '2001:db8::1', '127.0.0.1']) {
+    assert.equal(isProxyPeer(ip, trusted), true, ip);
+  }
+  for (const ip of ['203.0.113.8', '100.128.0.1', '2001:db9::1', 'garbage', undefined]) {
+    assert.equal(isProxyPeer(ip, trusted), false, String(ip));
+  }
+  for (const empty of [undefined, '', ' , ']) assert.equal(parseProxyList(empty), null);
+  for (const bad of ['proxy.example', '1.2.3', '1.2.3.4/33', '1.2.3.4/', '1.2.3.4/x', '1.2.3.4/8/8', '0.0.0.0/0', '::/0', '::1/129']) {
+    assert.throws(() => parseProxyList(bad), /not an IP address or CIDR range/, bad);
   }
 });

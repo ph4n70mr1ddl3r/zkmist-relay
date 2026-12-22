@@ -232,6 +232,7 @@ export class Relayer {
     this.spentSeen = new Map();
     /** @type {Map<string, number>} id -> when the receipt of a mined claim was first found missing */
     this.missingSince = new Map();
+    this.closedSince = null; // when reconcile first saw the claim window closed
     this.nonceFloor = { nonce: 0, at: 0 }; // first nonce known to be unspent (see #noteSpent)
 
     if (!Array.isArray(this.store.data.submissions)) this.store.data.submissions = [];
@@ -283,6 +284,7 @@ export class Relayer {
   /** Boot recovery: re-queue unfinished work; resolve interrupted pending txs. */
   start() {
     if (this.config.dryRun) return;
+    this.#save(); // drops proof data that older versions kept (see #save)
     const interrupted = [];
     for (const rec of this.records.values()) {
       if (rec.state === 'queued') {
@@ -523,7 +525,10 @@ export class Relayer {
         this.#finalize(rec, receipt);
         return;
       }
-      if (!spent) return;
+      if (!spent) {
+        if (rec.state === 'unknown') await this.#settleAfterClose(rec);
+        return;
+      }
       // The nonce went to another tx, so none of ours can land. Believe it only
       // if that still holds a while later: behind a load balancer the node
       // asked for receipts may lag the one asked for the nonce.
@@ -542,6 +547,29 @@ export class Relayer {
     } catch (e) {
       log('debug', 'reconcile postponed', { id: rec.id, error: oneLine(e.shortMessage ?? e.message) });
     }
+  }
+
+  /**
+   * The claim window closes for good, so a claim that did not make it can't any
+   * more: tell the claimant. Its nonce stays open, so reconcile keeps looking for
+   * a late receipt. Throws on RPC failure.
+   */
+  async #settleAfterClose(rec) {
+    if ((await this.#readAirdrop('isClaimWindowOpen')) !== false) {
+      this.closedSince = null;
+      return;
+    }
+    // Long enough for a lagging node to show the last claims that made it.
+    this.closedSince ??= Date.now();
+    if (Date.now() - this.closedSince < this.spentConfirmMs) return;
+    const claimed = await this.#readAirdrop('isClaimed', [rec.nullifier]);
+    if (rec.state !== 'unknown' || !this.#isUnresolved(rec)) return; // changed meanwhile
+    rec.state = 'failed';
+    rec.error = claimed
+      ? 'nullifier has already been claimed on-chain via another route'
+      : 'claim window closed (deadline passed or cap reached) before the tx was mined — the claim can no longer succeed';
+    this.#save();
+    log('info', 'unresolved claim settled: the claim window has closed', { id: rec.id, claimed });
   }
 
   /** A tx at this nonce was seen mined, so the next free one is higher. */
@@ -1289,9 +1317,17 @@ export class Relayer {
     }
   }
 
+  /** True once no tx will ever be signed for this record again. */
+  #isFinal(rec) {
+    if (rec.supersededBy) return true; // its replacement has its own copy of the proof
+    return (rec.state === 'mined' && rec.confirmed !== false) || (rec.state === 'failed' && rec.openNonce == null);
+  }
+
   /** Returns false if an immediate save did NOT reach the disk. */
   #save(immediate = false) {
     this.#prune();
+    // The proof is only kept for as long as it may have to be sent (again).
+    for (const rec of this.records.values()) if (rec.calldata && this.#isFinal(rec)) rec.calldata = null;
     this.store.data.submissions = [...this.records.values()];
     if (immediate) {
       // Crash-safety: broadcast state (txHash/nonce) and terminal states must

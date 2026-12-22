@@ -27,7 +27,8 @@ fully community-owned, privacy-preserving airdrop on Base.
 | Window | until `2027-01-01T00:00:00Z` or 1,000,000 claims |
 
 At boot the relay **verifies it is talking to the real deployment** (chain ID + on-chain
-`merkleRoot` must match the pinned `0x00cf0f…c0ba`) and refuses to start otherwise.
+`merkleRoot` must match the pinned `0x00cf0f…c0ba`) and refuses to start otherwise. While the RPC doesn't
+answer, it waits.
 
 ---
 
@@ -61,7 +62,7 @@ Claimant (local)                    This relay                          Base mai
 | Request spam | Per-IP fixed-window rate limit (in-memory only) + queue cap (`429`) |
 | Duplicate submissions | Nullifier dedup by idempotent replay + synchronous in-queue race guard (`enqueue` refuses while the same nullifier is queued/pending). Resubmitting an `unknown` claim reuses its nonce, so only one of its txs can ever be mined |
 | Status RPC abuse | `/api/status` chain reads are TTL-cached (≈4–6s), so polling cannot amplify RPC load on the relay's transport |
-| Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted |
+| Privacy | **No IP logging, no body logging.** Logs carry only method/path/status and public identifiers (nullifier, recipient, tx hash). IPs are used solely for the in-memory rate limiter and never persisted or emitted. The ledger on disk (`DATA_DIR`) keeps the nullifier, recipient, tx hashes and times of the last ~1,000 submissions, including ones that were never sent; the proof itself is deleted once the claim is final |
 
 ### What the relay learns about you (be aware)
 
@@ -149,12 +150,13 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
 | `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network. Requests the relay itself can't serve (`503`, full queue) don't count, up to 10× the limit |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. If left at `0` behind a proxy, all clients share one normal limit; the relay logs a warning when it notices. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
+| `TRUSTED_PROXIES` | — | Only with `TRUST_PROXY=1`. `X-Forwarded-For` is honored only from loopback/private addresses; if your proxy or CDN connects from any other address (public, `100.64.0.0/10`, …), list its IPs / CIDR ranges here, comma-separated. Otherwise all its users share one normal limit; the relay logs a warning when it notices |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed; it also takes at least 20 seconds, since Base makes several blocks per second |
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Fast if your RPC serves old balances (the public default does). Otherwise every block is read, and a day of Base (~430,000 blocks) takes many hours, so start at your wallet's first donation, not earlier |
 | `MIN_DONATION_ETH` | `0.00001` | Smallest transfer listed in `/api/donors`. Keeps dust spam from growing the ledger forever |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
 | `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. No donation address is shown. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
-| `LOG_LEVEL` | `info` | `debug`…`error` |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; anything else refuses to start |
 
 ### Operations runbook
 
@@ -163,7 +165,10 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   while the balance is below `MIN_RELAY_BALANCE_ETH`. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge. The balance is `null` until it has been read once.
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
-  re-checked every 30s and become `mined` or `failed` once their tx can be settled; `failed` with "out of gas" means: ask for donations.
+  re-checked every 30s and become `mined` or `failed` once their tx can be settled, or `failed` once the claim window has closed (a receipt found later still corrects that); `failed` with "out of gas" means: ask for donations.
+- **Keep it running**: use a process supervisor (e.g. systemd with `Restart=always`). If the RPC doesn't
+  answer at startup, the relay keeps trying (pauses of 1 to 30 seconds) and starts listening once it does;
+  a wrong chain, contract or setting makes it exit at once.
 - **One copy per wallet**: never run two relays with the same key or `DATA_DIR`. A second copy on the same
   port exits before touching anything; on a different port nothing stops it.
 - **Interrupted txs**: each signed tx is flushed to disk *before* it is sent; if that write fails (e.g. disk

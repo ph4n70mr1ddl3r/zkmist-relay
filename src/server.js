@@ -9,7 +9,7 @@
 //              (see GET /api/donate). Permissionless, no custodian logic.
 
 import http from 'node:http';
-import { createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
+import { BaseError, createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
 import { base } from 'viem/chains';
 import { loadEnvFile, loadConfig } from './config.js';
 import { setLogLevel, log, oneLine, jsonSafe, httpError, errorResponse, clientIpFromXff, isProxyPeer, rateLimitKey } from './util.js';
@@ -70,6 +70,30 @@ const tracker = new DonationTracker({
   dryRun: config.dryRun,
   log,
 });
+
+const BOOT_RETRY_MS = 1_000;
+const BOOT_RETRY_MAX_MS = 30_000;
+
+/**
+ * Run the boot checks, waiting out an RPC that doesn't answer (outage, or a host
+ * whose network comes up late): exiting would strand the claims on disk. A wrong
+ * answer is final and thrown.
+ */
+async function bootChecksWhenReachable() {
+  for (let pause = BOOT_RETRY_MS; ; pause = Math.min(pause * 2, BOOT_RETRY_MAX_MS)) {
+    try {
+      return await bootChecks();
+    } catch (e) {
+      // Not a viem error: a mismatch found by bootChecks. No data: there is no contract at the pinned address.
+      if (!(e instanceof BaseError) || e.walk((c) => c?.name === 'ContractFunctionZeroDataError')) throw e;
+      log('warn', 'the RPC does not answer — not listening yet, trying again', {
+        retryInSeconds: pause / 1000,
+        error: oneLine(e.message),
+      });
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
+  }
+}
 
 // Boot sanity: the RPC must serve Base mainnet with OUR pinned contracts.
 async function bootChecks() {
@@ -203,6 +227,7 @@ setInterval(() => {
 }, 10 * 60_000).unref?.();
 
 let warnedUntrustedProxy = false;
+let warnedUnknownProxy = false;
 
 function requestIp(req) {
   const peer = req.socket.remoteAddress ?? 'unknown';
@@ -211,9 +236,9 @@ function requestIp(req) {
     warnedUntrustedProxy = true;
     log('warn', 'requests seem to come through a reverse proxy, but TRUST_PROXY is off — all its clients share ONE rate limit; set TRUST_PROXY=1');
   }
-  if (config.trustProxy && isProxyPeer(peer)) {
-    // XFF is honored ONLY when the request arrives from a loopback/private
-    // peer (i.e. the actual reverse proxy) — a client with direct access
+  if (config.trustProxy && isProxyPeer(peer, config.trustedProxies)) {
+    // XFF is honored ONLY when the request arrives from a loopback/private or
+    // TRUSTED_PROXIES peer (i.e. the actual reverse proxy) — a client with direct access
     // cannot forge its own XFF header to rotate rate-limit keys. LAST hop
     // only, and it must parse as a literal IP (see clientIpFromXff) — a
     // proxy that forwards the client's header untouched cannot be abused to
@@ -225,6 +250,10 @@ function requestIp(req) {
     // in for many distinct clients — the one case that warrants the shared
     // bucket's proportionally larger budget.
     return { key: peer, shared: true };
+  }
+  if (config.trustProxy && !warnedUnknownProxy && req.headers['x-forwarded-for']) {
+    warnedUnknownProxy = true;
+    log('warn', 'ignored X-Forwarded-For from a public address (normal if a client connected directly) — if that was YOUR proxy, all its clients share ONE rate limit; add its address to TRUSTED_PROXIES');
   }
   // Direct connection (TRUST_PROXY=0, or a client bypassing the proxy): the
   // socket address uniquely identifies THIS client, so it gets the normal
@@ -857,7 +886,7 @@ server.headersTimeout = 15_000;
 // ── start ──────────────────────────────────────────────────────────────────
 
 async function main() {
-  await bootChecks();
+  await bootChecksWhenReachable();
   await relayer.refreshBalance(); // populate the cache BEFORE accepting traffic (avoids spurious boot-time 503s)
   await new Promise((resolve, reject) => {
     // Without an 'error' listener, a listen failure (EADDRINUSE, bad host…)
