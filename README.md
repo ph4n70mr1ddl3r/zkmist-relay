@@ -81,7 +81,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
 | `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy` |
 | `GET /api/donate` | Donation address + how-to + live balance |
-| `GET /api/donors?limit=50&offset=0` | Donation ledger (tx hash, donor, amount, confirmations) |
+| `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
 
 ### Claim (free) — curl
@@ -108,11 +108,13 @@ claimed / window closed · `422` proof rejected by on-chain simulation ·
 Send **native ETH on Base** to the relay wallet address (see `GET /api/donate`). That wallet *is*
 the gas payer, so donations directly fund free claims. Plain ETH transfers only:
 
-- ✅ any wallet, any contract, any amount ≥ 1 wei — recorded in `/api/donors`
+- ✅ direct transfers from a regular wallet, any amount ≥ 1 wei — recorded in `/api/donors`
+- ✅ ETH from smart-contract wallets (e.g. Coinbase Smart Wallet, Safe) or other contracts funds claims
+  too, but arrives as an internal transfer: it shows in the balance, **not** in `/api/donors`
 - ⚠️ **ERC-20s cannot pay gas** — tokens sent to the relay wallet are *not* usable and *not* auto-tracked
 - ⚠️ donations are irreversible plain transfers; there is no refund logic and no reward
 
-Donation tracking scans each new Base block (~2s) for transfers to the relay address and confirms
+Donation tracking scans each new Base block (~2s) for successful transfers to the relay address and confirms
 them after `DONATION_CONFIRMATIONS` blocks.
 
 ---
@@ -140,11 +142,12 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `BASE_RPC_URL` | `https://mainnet.base.org` | Base RPC. Prefer your own/private node |
 | `HOST` / `PORT` | `127.0.0.1` / `8080` | HTTP bind |
 | `MIN_RELAY_BALANCE_ETH` | `0.001` | Below this, new claims are refused with a donate hint. This much of the donations stays unspent, so keep it small; each claim's worst-case cost is also checked before sending |
+| `MAX_FEE_GWEI` | `0.5` | Most the relay will pay per gas. Above it, claims are refused (`503`) until fees drop; fee bumps never exceed it |
 | `MAX_QUEUE` | `64` | Max queued submissions before `429` |
-| `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window) |
+| `RATE_WINDOW_MIN` / `RATE_MAX` | `60` / `5` | Per-IP claim limit (fixed window). IPv6 clients are limited per `/64` network |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy. Rate limiting then keys on the **last** `X-Forwarded-For` hop (the one your proxy appended), which must parse as a literal IP — leftmost entries are client-controlled and never trusted. Requests without a usable IP in that header (misconfigured proxy, health probes) share one fallback bucket with a 20× budget, so a missing-XFF setup degrades to a bounded shared limit instead of locking everyone out. Configure the proxy to pass the real client IP (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) |
 | `DONATION_CONFIRMATIONS` | `8` | Blocks before a donation is marked confirmed |
-| `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history |
+| `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Covers at most ~19 blocks/s (a day of Base takes 40+ minutes), so start at your wallet's first donation, not earlier |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
 | `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
 | `LOG_LEVEL` | `info` | `debug`…`error` |
@@ -155,10 +158,10 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. Only the balance *above* `MIN_RELAY_BALANCE_ETH` is
   spendable on new claims. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge.
-- **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` states need
-  the nullifier checked on-chain; `failed` with "out of gas" means: ask for donations.
+- **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
+  re-checked every 30s and become `mined` or `failed` once their tx can be settled; `failed` with "out of gas" means: ask for donations.
 - **Interrupted txs**: each signed tx is flushed to disk *before* it is sent. On restart the relay
-  re-sends the identical tx if the claim is still open, waits for its receipt (60s) before touching
+  re-sends the identical tx if the claim is still open, waits for its receipt (45s) before touching
   the rest of the queue, then marks it `unknown`. A resubmitted `unknown` claim reuses the old nonce
   until that nonce is spent, so a claim is never mined twice.
 - **Sweep / rotate key**: the wallet is a plain EOA — `cast send` from it to move ETH (stop the

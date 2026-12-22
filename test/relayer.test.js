@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { keccak256, RpcRequestError } from 'viem';
+import { keccak256, RpcRequestError, TransactionReceiptNotFoundError } from 'viem';
 import { Relayer } from '../src/relayer.js';
 import { JsonStore } from '../src/store.js';
 
@@ -44,7 +44,7 @@ function fakeStore() {
 /**
  * @param {object} opts
  * @param {boolean} opts.sendFailsAfterFirst  sendTransaction rejects on attempts ≥ 2
- * @param {'timeout'|'hang'|'receipt'} opts.receiptMode  waitForTransactionReceipt behavior
+ * @param {'timeout'|'hang'|'receipt'} opts.receiptMode  getTransactionReceipt behavior
  * @param {number} opts.claimedAfter  isClaimed returns true from the Nth call on
  * @param {'success'|'reverted'} opts.receiptStatus  receipt status returned by 'receipt' mode
  */
@@ -80,8 +80,8 @@ function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', cla
     async getTransactionCount() {
       return 5n;
     },
-    async waitForTransactionReceipt() {
-      if (receiptMode === 'timeout') throw new Error('wait for transaction timed out');
+    async getTransactionReceipt({ hash }) {
+      if (receiptMode === 'timeout') throw new TransactionReceiptNotFoundError({ hash });
       if (receiptMode === 'hang') return new Promise(() => {}); // never settles
       return {
         status: receiptStatus,
@@ -102,6 +102,7 @@ function makeRelayer(clients, store) {
     account: ACCOUNT,
     config: { dryRun: false, minRelayBalanceWei: 0n },
     store,
+    receiptTimeoutMs: 0, // look once, don't wait
   });
 }
 
@@ -185,7 +186,7 @@ function makeFlakyClients({ failBlockTimes = 0, failBalanceTimes = 0, failNonceT
       await flaky(nonceBudget, 'getTransactionCount')();
       return 5n;
     },
-    async waitForTransactionReceipt() {
+    async getTransactionReceipt() {
       return {
         status: 'success',
         transactionHash: '0xmined',
@@ -267,7 +268,7 @@ test('rejected fee-bump replacements never leave a claim stuck in pending', asyn
   await until(() => ['unknown', 'failed'].includes(rec.state));
 
   assert.equal(rec.state, 'unknown');
-  assert.ok(rec.error.includes('isClaimed'), 'error must tell the claimant how to resolve it');
+  assert.ok(rec.error.includes('keeps checking'), 'error must tell the claimant what happens next');
   assert.equal(clients.counts.send, 4, 'initial send + 3 rejected bumps, then stop');
 });
 
@@ -355,21 +356,21 @@ test('race guard: a live (queued/pending) record blocks a second enqueue of the 
   );
 
   // Terminal state → resubmission is allowed again.
-  const relayer2 = makeRelayer(makeClients({ receiptMode: 'receipt' }), fakeStore());
+  const relayer2 = makeRelayer(makeClients({ receiptMode: 'receipt', receiptStatus: 'reverted' }), fakeStore());
   const r1 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => r1.state === 'mined');
+  await until(() => r1.state === 'failed');
   const r2 = relayer2.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n }); // must not throw
   assert.notEqual(r1.id, r2.id, 'resubmission after a terminal state creates a fresh record');
 });
 
 test('markSuperseded points the old record at its replacement and persists the link', async () => {
   const store = fakeStore();
-  const relayer = makeRelayer(makeClients({ receiptMode: 'receipt' }), store);
+  const relayer = makeRelayer(makeClients({ receiptMode: 'receipt', receiptStatus: 'reverted' }), store);
 
   const r1 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => r1.state === 'mined');
+  await until(() => r1.state === 'failed');
   const r2 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => r2.state === 'mined');
+  await until(() => r2.state === 'failed');
 
   relayer.markSuperseded(r1.id, r2.id);
   assert.equal(relayer.getRecord(r1.id).supersededBy, r2.id);

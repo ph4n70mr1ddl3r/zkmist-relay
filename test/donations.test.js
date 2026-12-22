@@ -10,7 +10,7 @@ const RELAY = '0x' + '44'.repeat(20);
 const DONOR = '0x' + 'aa'.repeat(20);
 
 /** Mock chain: donations are defined as { blockNumber, tx } entries. */
-function makeChain(donations, head) {
+function makeChain(donations, head, failed = []) {
   return {
     async getBlockNumber() {
       return BigInt(head);
@@ -18,6 +18,9 @@ function makeChain(donations, head) {
     async getBlock({ blockNumber }) {
       const txs = donations.filter((d) => d.blockNumber === Number(blockNumber)).map((d) => d.tx);
       return { transactions: txs };
+    },
+    async getTransactionReceipt({ hash }) {
+      return { status: failed.includes(hash) ? 'reverted' : 'success' };
     },
   };
 }
@@ -151,4 +154,46 @@ test('only inbound positive-value transfers to the relay are recorded', async ()
   assert.equal(store.data.donations.length, 1);
   assert.equal(store.data.donations[0].txHash, '0xkeep');
   assert.equal(store.data.donations[0].valueWei, '7');
+});
+
+test('a FAILED deposit that merely claims to send ETH is not a donation', async () => {
+  const store = fakeStore();
+  const tx = (hash, value) => ({ blockNumber: 100, tx: { hash, from: DONOR, to: RELAY, value } });
+  const chain = makeChain([tx('0xforged', 10n ** 24n), tx('0xreal', 5n)], 100, ['0xforged']);
+  const tracker = makeTracker(chain, store);
+  await tracker.pollOnce();
+  assert.deepEqual(tracker.totals(), { totalWei: 5n, count: 1 });
+});
+
+test('DONATION_SCAN_FROM works on a ledger that already has a watermark, without delaying live blocks', async () => {
+  const store = fakeStore();
+  const at = (blockNumber) => ({ blockNumber, tx: { hash: '0x' + blockNumber, from: DONOR, to: RELAY, value: 1n } });
+  store.data.lastScanned = 200;
+  const chain = makeChain([at(100), at(190), at(201)], 201);
+  const tracker = makeTracker(chain, store, { scanFrom: 100n });
+  await tracker.pollOnce();
+  assert.ok(store.data.donations.some((d) => d.blockNumber === 201), 'live block scanned in the first tick');
+  assert.equal(store.data.backfill.next, 148, 'backfill is capped per tick');
+
+  const resumed = makeTracker(chain, store, { scanFrom: 100n }); // restart mid-backfill
+  await resumed.pollOnce();
+  await resumed.pollOnce();
+  assert.deepEqual(store.data.donations.map((d) => d.blockNumber), [100, 190, 201], 'kept in block order');
+  assert.deepEqual(resumed.list(1).map((d) => d.blockNumber), [201], 'newest first');
+  assert.equal(store.data.backfill.next, 201);
+
+  const again = makeTracker({ ...chain, getBlock: () => assert.fail('finished backfill must not rerun') }, store, { scanFrom: 100n });
+  await again.pollOnce();
+});
+
+test('an RPC error mid-scan keeps the progress made so far', async () => {
+  const store = fakeStore();
+  store.data.lastScanned = 100;
+  const chain = makeChain([], 120);
+  const tracker = makeTracker(
+    { ...chain, getBlock: async (a) => (a.blockNumber === 110n ? Promise.reject(new Error('blip')) : chain.getBlock(a)) },
+    store
+  );
+  await assert.rejects(tracker.pollOnce(), /blip/);
+  assert.equal(store.data.lastScanned, 108);
 });

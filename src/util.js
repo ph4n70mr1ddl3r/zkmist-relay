@@ -88,6 +88,29 @@ export function clientIpFromXff(xff) {
 }
 
 /**
+ * Rate-limit key for an IP. An IPv6 customer controls at least a whole /64, so
+ * the key is that prefix — per-address keys could be rotated endlessly. IPv4
+ * (also in IPv4-mapped form) is used as is.
+ */
+export function rateLimitKey(ip) {
+  if (isIP(ip) !== 6) return ip;
+  let host;
+  try {
+    host = new URL(`http://[${ip.split('%')[0]}]`).hostname.slice(1, -1); // canonical form
+  } catch {
+    return ip;
+  }
+  const [head, tail] = host.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map((g) => parseInt(g, 16));
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return [groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255].join('.');
+  }
+  return groups.slice(0, 4).map((g) => g.toString(16)).join(':') + '::/64';
+}
+
+/**
  * True if the direct socket peer looks like a local/reverse-proxy address
  * (loopback, RFC1918 private, IPv6 ULA/link-local, or IPv6-mapped forms of
  * those). Used to gate X-Forwarded-For trust: XFF is honored only when the

@@ -5,16 +5,21 @@
 //
 // Restart safety: the scan watermark (lastScanned) is persisted and entries
 // are deduped by tx hash, so restarts and DONATION_SCAN_FROM backfills never
-// double-count a donation.
+// double-count a donation. A backfill has its own persisted cursor: it can be
+// requested at any time and never delays the live scan.
 //
 // Notes / limitations (documented in README):
-// - Only plain ETH transfers are counted. ERC-20s sent to the wallet cannot
-//   pay gas and are NOT tracked here (operator must sweep them manually).
-// - Internal transfers (e.g. from smart contracts pushing ETH) are not
+// - Only plain, successful ETH transfers are counted. ERC-20s sent to the
+//   wallet cannot pay gas and are NOT tracked (operator must sweep them).
+// - Internal transfers (smart-contract wallets, contracts pushing ETH) are not
 //   visible in block tx lists; such donations are reflected in the balance
 //   but not attributed in this ledger.
 
 import { oneLine } from './util.js';
+
+const MAX_LIVE_BLOCKS_PER_TICK = 24;
+const MAX_BACKFILL_BLOCKS_PER_TICK = 48;
+const FETCH_CONCURRENCY = 4;
 
 export class DonationTracker {
   // Guard for stop() racing an in-flight tick: without it, the finally in
@@ -88,19 +93,10 @@ export class DonationTracker {
   async pollOnce() {
     const head = await this.publicClient.getBlockNumber();
 
-    if (this.lastScanned === null) {
-      // `lastScanned` is the highest block FULLY processed, so the resume
-      // point starts one BELOW the first block we want examined: a
-      // DONATION_SCAN_FROM backfill must include the block named in the
-      // config, and a fresh live scan re-checks the boot head block (a
-      // donation mined in the very block seen at startup is not missed).
-      // The seenTxHashes dedup guard makes any overlap safe.
-      if (this.scanFrom !== null && this.scanFrom <= head) {
-        this.lastScanned = this.scanFrom - 1n;
-      } else {
-        this.lastScanned = head - 1n;
-      }
-    }
+    // A fresh live scan starts AT the boot head block, so a donation mined in
+    // the very block seen at startup is not missed.
+    if (this.lastScanned === null) this.lastScanned = head - 1n;
+    this.#planBackfill();
 
     // 1) confirm previously-seen donations
     let changed = false;
@@ -111,51 +107,86 @@ export class DonationTracker {
       }
     }
 
-    // 2) scan new blocks (cap per tick to avoid hammering the RPC)
-    const MAX_BLOCKS_PER_TICK = 24;
-    let from = this.lastScanned + 1n;
-    let scannedUpTo = this.lastScanned;
-    let n = 0;
-    while (from <= head && n < MAX_BLOCKS_PER_TICK) {
-      const blockNumber = from;
-      const block = await this.publicClient.getBlock({ blockNumber, includeTransactions: true });
-      for (const tx of block.transactions) {
-        if (
-          tx.to &&
-          tx.to.toLowerCase() === this.relayAddress.toLowerCase() &&
-          tx.from.toLowerCase() !== this.relayAddress.toLowerCase() &&
-          tx.value > 0n
-        ) {
-          if (this.seenTxHashes.has(tx.hash)) continue; // already recorded by a previous run/rescan
-          this.seenTxHashes.add(tx.hash);
-          this.store.data.donations.push({
-            txHash: tx.hash,
-            from: tx.from,
-            valueWei: tx.value.toString(),
-            blockNumber: Number(blockNumber),
-            confirmed: false,
-            seenAt: new Date().toISOString(),
-          });
-          this.log('info', 'donation received', {
-            from: tx.from,
-            valueEth: Number(tx.value) / 1e18,
-            txHash: tx.hash,
-            blockNumber: Number(blockNumber),
-          });
-          changed = true;
-        }
-      }
-      scannedUpTo = blockNumber;
-      from += 1n;
-      n += 1;
-    }
-    if (scannedUpTo !== this.lastScanned) {
-      this.lastScanned = scannedUpTo;
-      this.store.data.lastScanned = Number(scannedUpTo); // persisted resume point
-      changed = true;
-    }
-
     if (changed) this.store.scheduleSave();
+
+    // 2) new blocks, then any backfill (both capped per tick to spare the RPC)
+    await this.#scan(this.lastScanned + 1n, head, MAX_LIVE_BLOCKS_PER_TICK, (upTo) => {
+      this.lastScanned = upTo;
+      this.store.data.lastScanned = Number(upTo);
+    });
+    const job = this.store.data.backfill;
+    if (this.scanFrom !== null && job && job.next <= job.to) {
+      await this.#scan(BigInt(job.next), BigInt(job.to), MAX_BACKFILL_BLOCKS_PER_TICK, (upTo) => {
+        job.next = Number(upTo) + 1;
+      });
+      if (job.next > job.to) this.log('info', 'donation backfill complete', { from: job.from, to: job.to });
+    }
+  }
+
+  /** Start a backfill if DONATION_SCAN_FROM asks for one that hasn't been started. */
+  #planBackfill() {
+    if (this.scanFrom === null || this.scanFrom > this.lastScanned) return;
+    const from = Number(this.scanFrom);
+    if (this.store.data.backfill?.from === from) return; // running or done
+    this.store.data.backfill = { from, next: from, to: Number(this.lastScanned) };
+    this.store.scheduleSave();
+    this.log('info', 'donation backfill started', { from, blocks: Number(this.lastScanned) - from + 1 });
+  }
+
+  /**
+   * Scan up to maxBlocks of [from, to], a few at a time. Progress is reported
+   * after every batch, so an RPC error only repeats the batch it hit.
+   */
+  async #scan(from, to, maxBlocks, onProgress) {
+    const last = from + BigInt(maxBlocks) - 1n < to ? from + BigInt(maxBlocks) - 1n : to;
+    while (from <= last) {
+      const batch = [];
+      for (let n = from; n <= last && batch.length < FETCH_CONCURRENCY; n++) batch.push(n);
+      const found = await Promise.all(batch.map((n) => this.#donationsIn(n)));
+      for (const d of found.flat()) this.#record(d);
+      from = batch[batch.length - 1] + 1n;
+      onProgress(from - 1n);
+      this.store.scheduleSave();
+    }
+  }
+
+  async #donationsIn(blockNumber) {
+    const relay = this.relayAddress.toLowerCase();
+    const block = await this.publicClient.getBlock({ blockNumber, includeTransactions: true });
+    const found = [];
+    for (const tx of block.transactions) {
+      if (tx.to?.toLowerCase() !== relay || tx.from.toLowerCase() === relay || tx.value <= 0n) continue;
+      if (this.seenTxHashes.has(tx.hash)) continue; // recorded by a previous run/rescan
+      // Being in a block does not mean the ETH arrived: Base includes L1
+      // deposits that FAILED, with whatever value their sender made up.
+      const receipt = await this.publicClient.getTransactionReceipt({ hash: tx.hash });
+      if (receipt.status !== 'success') continue;
+      found.push({
+        txHash: tx.hash,
+        from: tx.from,
+        valueWei: tx.value.toString(),
+        blockNumber: Number(blockNumber),
+        confirmed: false,
+        seenAt: new Date().toISOString(),
+      });
+    }
+    return found;
+  }
+
+  /** Insert in block order: a backfill finds old donations after new ones. */
+  #record(d) {
+    if (this.seenTxHashes.has(d.txHash)) return;
+    this.seenTxHashes.add(d.txHash);
+    const all = this.store.data.donations;
+    let i = all.length;
+    while (i > 0 && all[i - 1].blockNumber > d.blockNumber) i--;
+    all.splice(i, 0, d);
+    this.log('info', 'donation received', {
+      from: d.from,
+      valueEth: Number(d.valueWei) / 1e18,
+      txHash: d.txHash,
+      blockNumber: d.blockNumber,
+    });
   }
 
   /** Newest-first, paginated. */

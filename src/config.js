@@ -1,6 +1,6 @@
 // Configuration from environment (optionally a local .env file, loaded natively).
 
-import { parseEther } from 'viem';
+import { parseEther, parseGwei } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { log, oneLine } from './util.js';
 
@@ -77,6 +77,17 @@ function ethEnv(env, name, def, { min = 0n } = {}) {
   return wei;
 }
 
+/** Fee cap in gwei → wei. */
+function gweiEnv(env, name, def) {
+  const raw = env[name] || def;
+  let wei = 0n;
+  try {
+    wei = parseGwei(String(raw).trim());
+  } catch { /* reported below */ }
+  if (wei <= 0n) throw new Error(`Invalid ${name}=${raw} (expected a gwei amount above 0, e.g. ${def})`);
+  return wei;
+}
+
 export function loadConfig(env = process.env) {
   const dryRun = boolEnv(env, 'DRY_RUN', false);
 
@@ -117,6 +128,7 @@ export function loadConfig(env = process.env) {
     host: env.HOST || '127.0.0.1',
     port: intEnv(env, 'PORT', 8080, { min: 1, max: 65535 }),
     minRelayBalanceWei: ethEnv(env, 'MIN_RELAY_BALANCE_ETH', '0.001'),
+    maxFeePerGasWei: gweiEnv(env, 'MAX_FEE_GWEI', '0.5'),
     maxQueue: intEnv(env, 'MAX_QUEUE', 64, { min: 1, max: 10_000 }),
     rateWindowMs: intEnv(env, 'RATE_WINDOW_MIN', 60, { min: 1, max: 60 * 24 * 30 }) * 60_000,
     rateMax: intEnv(env, 'RATE_MAX', 5, { min: 1, max: 10_000 }),
@@ -142,6 +154,7 @@ export function loadConfig(env = process.env) {
     relayAddress: config.relayAddress,
     listen: `${config.host}:${config.port}`,
     minRelayBalanceEth: Number(config.minRelayBalanceWei) / 1e18,
+    maxFeeGwei: Number(config.maxFeePerGasWei) / 1e9,
     maxQueue: config.maxQueue,
     rate: `${config.rateMax} per ${config.rateWindowMs / 60000}min/IP`,
     donationConfirmations: config.donationConfirmations,

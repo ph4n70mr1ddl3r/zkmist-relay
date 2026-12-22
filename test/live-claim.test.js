@@ -35,14 +35,14 @@ const proofFor = (n) => ({
 });
 
 function startNode() {
-  const node = { down: new Set(), mined: new Map(), block: 100 };
+  const node = { down: new Set(), mined: new Map(), block: 100, baseFee: 5_000_000n };
   const invalid = () => Object.assign(new Error('Invalid params'), { code: -32602 });
   const need = (ok) => {
     if (!ok) throw invalid();
   };
   const isTag = (t) => ['latest', 'pending'].includes(t) || /^0x[0-9a-f]+$/.test(t);
   const block = () => ({
-    number: toHex(node.block), hash: word(BigInt(node.block)), baseFeePerGas: toHex(5_000_000n), transactions: [],
+    number: toHex(node.block), hash: word(BigInt(node.block)), baseFeePerGas: toHex(node.baseFee), transactions: [],
   });
   const methods = {
     eth_chainId: () => toHex(8453),
@@ -69,7 +69,7 @@ function startNode() {
         ? {
             transactionHash: hash, status: '0x1', blockNumber: toHex(node.block), blockHash: word(1n),
             gasUsed: toHex(404_000n), cumulativeGasUsed: toHex(404_000n), effectiveGasPrice: toHex(6_000_000n),
-            logs: [], transactionIndex: '0x0', type: '0x2', contractAddress: null,
+            l1Fee: toHex(35_000_000_000n), logs: [], transactionIndex: '0x0', type: '0x2', contractAddress: null,
           }
         : null,
   };
@@ -128,6 +128,7 @@ test('live mode: claims are mined end to end; an outage is a 503 and never leaks
       BASE_RPC_URL: `http://127.0.0.1:${node.port}/v3/SECRETKEY`,
       PORT: String(port),
       DATA_DIR: dataDir,
+      RATE_MAX: '50',
     },
   });
   proc.stdout.on('data', (c) => (log += c));
@@ -156,6 +157,15 @@ test('live mode: claims are mined end to end; an outage is a 503 and never leaks
     assert.ok(node.mined.has(final.txHash));
   }
 
+  const spent = (await (await fetch(url('/api/status'))).json()).relay.stats.gasSpentWei;
+  assert.equal(spent, String(2n * (404_000n * 6_000_000n + 35_000_000_000n)), 'includes the L1 fee');
+
+  node.baseFee = 10n ** 9n; // 1 gwei: above the default MAX_FEE_GWEI
+  const pricey = await post(proofFor(3));
+  assert.equal(pricey.status, 503, JSON.stringify(pricey.body));
+  assert.ok(pricey.body.error.includes('fees'), pricey.body.error);
+  node.baseFee = 5_000_000n;
+
   node.down.add('eth_estimateGas');
   const outage = await post(proofFor(3));
   assert.equal(outage.status, 503, JSON.stringify(outage.body));
@@ -164,6 +174,8 @@ test('live mode: claims are mined end to end; an outage is a 503 and never leaks
   node.down.add('eth_call');
   await until(async () => (await fetch(url('/api/status'))).status === 503, () => 'status outage');
   await until(async () => log.includes('airdrop state fetch failed'), () => 'outage log');
+  const landing = await (await fetch(url('/'), { headers: { accept: 'text/html' } })).text();
+  assert.ok(landing.includes('0.1 ETH'), 'the last known balance is still shown during an outage');
   assert.ok(!log.includes('SECRETKEY'), 'RPC key leaked to the logs');
   assert.equal(node.mined.size, 2);
 });

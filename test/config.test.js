@@ -111,3 +111,14 @@ test('default minimum balance strands at most 0.001 ETH of donations', () => {
   captureConsoleLogs(() => (cfg = loadConfig({ DRY_RUN: '1' })));
   assert.equal(cfg.minRelayBalanceWei, 10n ** 15n);
 });
+
+test('MAX_FEE_GWEI: defaults to 0.5, rejects zero and garbage', () => {
+  const load = (MAX_FEE_GWEI) => {
+    let cfg;
+    captureConsoleLogs(() => (cfg = loadConfig({ DRY_RUN: '1', MAX_FEE_GWEI })));
+    return cfg.maxFeePerGasWei;
+  };
+  assert.equal(load(undefined), 500_000_000n);
+  assert.equal(load('2'), 2_000_000_000n);
+  for (const bad of ['0', '-1', 'lots']) assert.throws(() => load(bad), /Invalid MAX_FEE_GWEI/, bad);
+});

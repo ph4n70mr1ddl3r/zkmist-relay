@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clientIpFromXff, isProxyPeer, oneLine } from '../src/util.js';
+import { clientIpFromXff, isProxyPeer, oneLine, rateLimitKey } from '../src/util.js';
 
 test('oneLine strips viem JSON-RPC request bodies (may embed claim calldata)', () => {
   const msg = [
@@ -100,4 +100,17 @@ test('isProxyPeer: public and garbage addresses are never trusted as proxy peers
   for (const addr of ['8.8.8.8', '172.32.0.1', '172.15.0.1', '::ffff:8.8.8.8', '2001:db8::1', '', null, undefined, 42]) {
     assert.equal(isProxyPeer(addr), false, String(addr));
   }
+});
+
+test('rateLimitKey: one key per IPv6 /64, however the address is written; IPv4 stays exact', () => {
+  const key = '2001:db8:1:2::/64';
+  for (const ip of ['2001:db8:1:2::1', '2001:db8:1:2:ffff:ffff:ffff:ffff', '2001:0DB8:0001:0002:0:0:0:9']) {
+    assert.equal(rateLimitKey(ip), key, ip);
+  }
+  assert.notEqual(rateLimitKey('2001:db8:1:3::1'), key);
+  assert.equal(rateLimitKey('::1'), '0:0:0:0::/64');
+  assert.equal(rateLimitKey('fe80::1%eth0'), 'fe80:0:0:0::/64');
+  assert.equal(rateLimitKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(rateLimitKey('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(rateLimitKey('unknown'), 'unknown');
 });

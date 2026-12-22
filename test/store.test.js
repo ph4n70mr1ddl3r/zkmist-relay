@@ -86,3 +86,15 @@ test('non-object top-level JSON (array) is treated as corrupt and moved aside', 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('an existing but unreadable store refuses to start instead of being overwritten later', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkmist-store-test-'));
+  try {
+    const file = path.join(dir, 'store.json');
+    fs.mkdirSync(file); // reading it fails with EISDIR, even for root
+    assert.throws(() => new JsonStore(file, { submissions: [] }), /refusing to start/);
+    assert.ok(fs.existsSync(file));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

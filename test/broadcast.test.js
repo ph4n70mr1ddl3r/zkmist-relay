@@ -5,7 +5,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { keccak256, parseTransaction, RpcRequestError, HttpRequestError, TimeoutError } from 'viem';
+import {
+  keccak256, parseTransaction, RpcRequestError, HttpRequestError, TimeoutError, TransactionReceiptNotFoundError,
+} from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { Relayer } from '../src/relayer.js';
 
@@ -19,6 +21,7 @@ const rpcError = (message, code = -32000) =>
 
 /** Chain double. `sent` collects every raw tx; override any method per test. */
 function setup({ submissions = [], ...overrides } = {}) {
+  // overrides: publicClient, send, config, receiptTimeoutMs
   const chain = { latest: 5, claimed: false, sent: [], calls: [] };
   const store = { data: { submissions, totalGasSpentWei: '0' }, scheduleSave() {}, flush() {} };
   const publicClient = {
@@ -34,8 +37,8 @@ function setup({ submissions = [], ...overrides } = {}) {
       assert.equal(args?.address, ACCOUNT.address, 'getTransactionCount must be called with { address }');
       return args.blockTag === 'pending' ? chain.latest + chain.sent.length : chain.latest;
     },
-    waitForTransactionReceipt: async () => {
-      throw new Error('timed out');
+    getTransactionReceipt: async ({ hash }) => {
+      throw new TransactionReceiptNotFoundError({ hash });
     },
     ...overrides.publicClient,
   };
@@ -50,8 +53,10 @@ function setup({ submissions = [], ...overrides } = {}) {
     publicClient,
     walletClient,
     account: ACCOUNT,
-    config: { dryRun: false, minRelayBalanceWei: 0n },
+    config: { dryRun: false, minRelayBalanceWei: 0n, ...overrides.config },
     store,
+    receiptTimeoutMs: overrides.receiptTimeoutMs ?? 0, // default: look once, don't wait
+    spentConfirmMs: 30,
   });
   return { relayer, chain, store };
 }
@@ -80,7 +85,7 @@ test('the signed tx and its hash are persisted BEFORE it is sent', async () => {
     send: async (raw, _chain, store) => {
       persisted ??= structuredClone(store.data.submissions[0]);
     },
-    publicClient: { waitForTransactionReceipt: async ({ hash }) => receipt(hash) },
+    publicClient: { getTransactionReceipt: async ({ hash }) => receipt(hash) },
   });
   const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
   assert.equal(persisted.state, 'pending');
@@ -101,7 +106,7 @@ for (const [name, error] of [
       send: async () => {
         throw error;
       },
-      publicClient: { waitForTransactionReceipt: async ({ hash }) => receipt(hash) },
+      publicClient: { getTransactionReceipt: async ({ hash }) => receipt(hash) },
     });
     const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
     assert.equal(rec.state, 'mined');
@@ -229,8 +234,8 @@ test('restart: an interrupted tx is re-sent unchanged and settled before the que
       saved('b', 'queued', { ...OTHER, openNonce: null }),
     ],
     publicClient: {
-      waitForTransactionReceipt: async ({ hash }) => {
-        if (hash === txHash) {
+      getTransactionReceipt: async ({ hash }) => {
+        if (hash === txHash && sentDuringRecovery === undefined) {
           await new Promise((r) => setTimeout(r, 100)); // ample time for 'b' to jump ahead
           sentDuringRecovery = chain.sent.length;
         }
@@ -254,4 +259,172 @@ test('restart: an interrupted tx is NOT re-sent if the claim landed another way'
   relayer.start();
   assert.equal((await settled(relayer.getRecord('a'))).state, 'unknown');
   assert.equal(chain.sent.length, 0);
+});
+
+/** A setup whose receipts come from `mined`: hash → receipt. */
+function withReceipts(options = {}) {
+  const mined = new Map();
+  const ctx = setup({
+    ...options,
+    publicClient: {
+      getTransactionReceipt: async ({ hash }) => {
+        if (mined.has(hash)) return mined.get(hash);
+        throw new TransactionReceiptNotFoundError({ hash });
+      },
+      ...options.publicClient,
+    },
+  });
+  return { ...ctx, mined };
+}
+const GAS = 404_000n * 10n;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('an RPC error while waiting for a receipt does not trigger a fee bump', async () => {
+  let polls = 0;
+  const { relayer, chain } = setup({
+    receiptTimeoutMs: 5_000,
+    publicClient: {
+      getTransactionReceipt: async ({ hash }) => {
+        if (++polls === 1) throw new HttpRequestError({ body: {}, url: 'http://rpc', status: 502 });
+        return receipt(hash);
+      },
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined');
+  assert.equal(chain.sent.length, 1);
+});
+
+test('an earlier same-nonce tx that lands during escalation is recognized as mined', async () => {
+  const { relayer, chain, mined } = withReceipts({
+    send: async (raw, c) => {
+      if (c.sent.length === 2) mined.set(keccak256(c.sent[0]), receipt(keccak256(c.sent[0])));
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'mined');
+  assert.equal(rec.txHash, keccak256(chain.sent[0]));
+});
+
+test('unknown → mined once the tx lands late, with its gas counted exactly once', async () => {
+  const { relayer, chain, mined } = withReceipts();
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'unknown');
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'unknown', 'nothing landed yet');
+  const hash = keccak256(chain.sent[1]);
+  mined.set(hash, receipt(hash));
+  await Promise.all([relayer.reconcileAll(), relayer.reconcile(rec), relayer.reconcile(rec)]);
+  assert.equal(rec.state, 'mined');
+  assert.equal(rec.txHash, hash);
+  assert.equal(rec.error, null);
+  assert.equal(relayer.stats().gasSpentWei, GAS.toString());
+});
+
+for (const [claimed, message] of [[false, 'please resubmit'], [true, 'another route']]) {
+  test(`unknown → failed once its nonce went to another tx (claimed elsewhere: ${claimed})`, async () => {
+    const { relayer, chain } = withReceipts();
+    const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+    chain.latest = 6;
+    chain.claimed = claimed;
+    await relayer.reconcileAll();
+    await relayer.reconcile(rec);
+    assert.equal(rec.state, 'unknown', 'a single look may be a lagging node');
+    await pause(40);
+    await relayer.reconcileAll();
+    assert.equal(rec.state, 'failed');
+    assert.ok(rec.error.includes(message), rec.error);
+    assert.equal(rec.openNonce, null);
+  });
+}
+
+test('an unreachable RPC never settles an unknown claim', async () => {
+  let down = false;
+  const { relayer, chain } = setup({
+    publicClient: {
+      getTransactionReceipt: async ({ hash }) => {
+        if (down) throw new HttpRequestError({ body: {}, url: 'http://rpc', status: 500 });
+        throw new TransactionReceiptNotFoundError({ hash });
+      },
+    },
+  });
+  const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  down = true;
+  chain.latest = 6;
+  await relayer.reconcileAll();
+  await pause(40);
+  await relayer.reconcileAll();
+  assert.equal(rec.state, 'unknown');
+});
+
+test('resubmission finds that the original tx landed: mined, nothing re-sent, gas counted once', async () => {
+  const { relayer, chain, mined } = withReceipts();
+  const first = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  const sent = chain.sent.length;
+  const hash = keccak256(chain.sent[0]);
+  mined.set(hash, receipt(hash));
+  chain.latest = 6;
+  chain.claimed = true;
+  const second = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  await relayer.reconcileAll();
+  assert.equal(second.state, 'mined');
+  assert.equal(second.txHash, hash);
+  assert.equal(first.state, 'unknown', 'superseded record is left to its replacement');
+  assert.equal(chain.sent.length, sent);
+  assert.equal(relayer.stats().gasSpentWei, GAS.toString());
+  assert.throws(() => relayer.enqueue(CLAIM, '0xdead', SIM), { code: 'DUPLICATE_IN_FLIGHT' });
+});
+
+test('gas total includes the L1 data fee Base charges on top', async () => {
+  const { relayer } = setup({
+    publicClient: { getTransactionReceipt: async ({ hash }) => ({ ...receipt(hash), l1Fee: 77n }) },
+  });
+  await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(relayer.stats().gasSpentWei, (GAS + 77n).toString());
+});
+
+test('fee cap: bumps never exceed it, and a claim is refused when the network costs more', async () => {
+  const capped = setup({ config: { maxFeePerGasWei: 1_200n } });
+  await settled(capped.relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.deepEqual(capped.chain.sent.map((r) => parseTransaction(r).maxFeePerGas), [1_000n, 1_200n, 1_200n, 1_200n]);
+
+  const refused = setup({ config: { maxFeePerGasWei: 999n } });
+  const rec = await settled(refused.relayer.enqueue(CLAIM, '0xdead', SIM));
+  assert.equal(rec.state, 'failed');
+  assert.ok(rec.error.includes('NOT submitted'), rec.error);
+  assert.equal(refused.chain.sent.length, 0);
+});
+
+test('an unread balance is not reported as empty', async () => {
+  let fail = true;
+  const { relayer } = setup({
+    config: { minRelayBalanceWei: 1n },
+    publicClient: {
+      getBalance: async () => {
+        if (fail) throw new Error('rpc down');
+        return 0n;
+      },
+    },
+  });
+  await relayer.refreshBalance();
+  assert.equal(relayer.balanceKnown, false);
+  assert.equal(relayer.needsDonations(), false);
+  fail = false;
+  await relayer.refreshBalance();
+  assert.equal(relayer.needsDonations(), true);
+});
+
+test('over 1000 records: live and unresolved ones all reach disk, old settled ones are dropped', async () => {
+  const id = (i) => '0x' + (i + 1).toString(16).padStart(64, '0');
+  const submissions = Array.from({ length: 1100 }, (_, i) =>
+    saved('r' + i, i < 50 ? 'unknown' : i < 1050 ? 'queued' : 'failed', {
+      nullifier: id(i), openNonce: i < 50 ? '5' : null, txHash: i < 50 ? '0xaa' : null,
+    })
+  );
+  const { relayer, store } = setup({ submissions, publicClient: { readContract: () => new Promise(() => {}) } });
+  relayer.enqueue({ ...CLAIM, nullifier: id(5_000) }, '0xdead', SIM);
+  const states = Object.groupBy(store.data.submissions, (r) => r.state);
+  assert.equal(states.unknown.length, 50);
+  assert.equal(states.queued.length, 1001);
+  assert.equal(states.failed, undefined);
 });

@@ -25,10 +25,10 @@ export class JsonStore {
     try {
       raw = fs.readFileSync(this.path, 'utf8');
     } catch (e) {
-      if (e.code !== 'ENOENT') {
-        log('warn', `store: could not read ${this.path} — starting from defaults`, { error: oneLine(e.message) });
-      }
-      return;
+      if (e.code === 'ENOENT') return;
+      // It exists but can't be read. Starting from defaults would overwrite it
+      // on the next save (rename needs no permission on the file itself).
+      throw new Error(`store: cannot read ${this.path} — refusing to start and overwrite it: ${oneLine(e.message)}`);
     }
 
     let parsed;
@@ -56,10 +56,9 @@ export class JsonStore {
           error: cause,
         });
       } catch (e2) {
-        log('error', `store: ${this.path} is corrupt and could not be moved aside — starting from defaults`, {
-          error: cause,
-          renameError: oneLine(e2.message),
-        });
+        throw new Error(
+          `store: ${this.path} is corrupt (${cause}) and could not be moved aside — refusing to start and overwrite it: ${oneLine(e2.message)}`
+        );
       }
       return;
     }

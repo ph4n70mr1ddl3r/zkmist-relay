@@ -22,6 +22,9 @@ import { log, oneLine } from './util.js';
 
 const MAX_FEE_ESCALATIONS = 3;
 const RECEIPT_TIMEOUT_MS = 45_000;
+const RECEIPT_POLL_MS = 1_000;
+const RECONCILE_INTERVAL_MS = 30_000;
+const SPENT_CONFIRM_MS = 20_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
 const RESERVE_WEI = parseEther('0.00005');
@@ -103,13 +106,25 @@ export class Relayer {
    * @param {import('viem').LocalAccount|null} opts.account
    * @param {object} opts.config
    * @param {import('./store.js').JsonStore} opts.store { submissions: [] }
+   * @param {number} [opts.receiptTimeoutMs] wait per broadcast before bumping fees
+   * @param {number} [opts.spentConfirmMs] how long a spent nonce must stay unexplained
    */
-  constructor({ publicClient, walletClient, account, config, store }) {
+  constructor({
+    publicClient,
+    walletClient,
+    account,
+    config,
+    store,
+    receiptTimeoutMs = RECEIPT_TIMEOUT_MS,
+    spentConfirmMs = SPENT_CONFIRM_MS,
+  }) {
     this.publicClient = publicClient;
     this.walletClient = walletClient;
     this.account = account;
     this.config = config;
     this.store = store;
+    this.receiptTimeoutMs = receiptTimeoutMs;
+    this.spentConfirmMs = spentConfirmMs;
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
     this.records = new Map();
@@ -120,6 +135,10 @@ export class Relayer {
     this.busy = false;
     this.gasSpentWei = 0n;
     this.cachedBalanceWei = 0n;
+    this.balanceKnown = false; // no successful balance read yet
+    this.reconciling = false;
+    /** @type {Map<string, number>} id -> when reconcile first saw its nonce spent */
+    this.spentSeen = new Map();
 
     if (!Array.isArray(this.store.data.submissions)) this.store.data.submissions = [];
     this.#load();
@@ -134,6 +153,7 @@ export class Relayer {
       if (rec.openNonce === undefined) {
         rec.openNonce = rec.state === 'pending' || rec.state === 'unknown' ? (rec.nonce ?? null) : null;
       }
+      if (!Array.isArray(rec.txHashes)) rec.txHashes = rec.txHash ? [rec.txHash] : [];
       // Records are oldest-first. The newest attempt owns the nullifier, unless
       // an earlier one is live or mined — a stale failure must never hide it.
       const bound = this.records.get(this.byNullifier.get(rec.nullifier));
@@ -153,7 +173,7 @@ export class Relayer {
       let seed = 0n;
       for (const rec of this.store.data.submissions) {
         if (rec?.gasUsed != null && rec?.effectiveGasPriceWei != null) {
-          seed += BigInt(rec.gasUsed) * BigInt(rec.effectiveGasPriceWei);
+          seed += BigInt(rec.gasUsed) * BigInt(rec.effectiveGasPriceWei) + BigInt(rec.l1FeeWei ?? 0);
         }
       }
       this.gasSpentWei = seed;
@@ -196,6 +216,7 @@ export class Relayer {
     // The INITIAL balance refresh is awaited by server.js before it starts
     // listening, so the circuit breaker never sees a spurious zero balance.
     setInterval(() => void this.refreshBalance(), 15_000).unref?.();
+    setInterval(() => void this.reconcileAll(), RECONCILE_INTERVAL_MS).unref?.();
     log('info', 'relayer started', { requeued: this.queue.length });
   }
 
@@ -220,21 +241,112 @@ export class Relayer {
         });
       }
     }
-    try {
-      const receipt = await this.publicClient.waitForTransactionReceipt({
-        hash: rec.txHash,
-        timeout: 60_000,
-        pollingInterval: 1_000,
-      });
-      this.#finalize(rec, receipt);
-    } catch {
-      rec.state = 'unknown';
-      rec.rawTx = null;
-      rec.error =
-        'relay restarted while the tx was pending and it never confirmed — it may still land; check the nullifier on-chain (isClaimed) before retrying';
-      this.#save();
-    }
+    const receipt = await this.#waitForReceipt(rec);
+    if (receipt) this.#finalize(rec, receipt);
+    else this.#markUnknown(rec, 'relay restarted while the tx was pending and it has not confirmed yet');
   };
+
+  /**
+   * Receipt of whichever tx sent for this claim was mined, or null if none is.
+   * Same-nonce replacements exclude each other, so there is at most one.
+   * Throws if the RPC failed to answer and no receipt was found.
+   */
+  async #findReceipt(rec) {
+    let rpcError = null;
+    for (const hash of [...rec.txHashes].reverse()) {
+      try {
+        const receipt = await this.publicClient.getTransactionReceipt({ hash });
+        if (receipt) return receipt;
+      } catch (e) {
+        if (e?.name !== 'TransactionReceiptNotFoundError') rpcError = e;
+      }
+    }
+    if (rpcError) throw rpcError;
+    return null;
+  }
+
+  /** Poll for a receipt until the timeout; RPC errors just mean "ask again". */
+  async #waitForReceipt(rec) {
+    const deadline = Date.now() + this.receiptTimeoutMs;
+    for (;;) {
+      const receipt = await this.#findReceipt(rec).catch(() => null);
+      if (receipt) return receipt;
+      const left = deadline - Date.now();
+      if (left <= 0) return null;
+      await sleep(Math.min(RECEIPT_POLL_MS, left));
+    }
+  }
+
+  #markUnknown(rec, why) {
+    rec.state = 'unknown';
+    rec.rawTx = null;
+    rec.error = why + ' — it may still land; the relay keeps checking and will update this status';
+    this.#save();
+    log('warn', 'claim outcome unknown for now', { id: rec.id, txHash: rec.txHash, why });
+  }
+
+  /** True while a tx sent for this settled claim could still turn out mined. */
+  #isUnresolved(rec) {
+    return (
+      (rec.state === 'unknown' || rec.state === 'failed') &&
+      rec.txHashes.length > 0 &&
+      (rec.state === 'unknown' || rec.openNonce != null) &&
+      this.byNullifier.get(rec.nullifier) === rec.id // superseded: its replacement carries the txs
+    );
+  }
+
+  /** Settle claims whose tx outcome was not known when the relay stopped waiting. */
+  async reconcileAll() {
+    if (this.reconciling) return;
+    this.reconciling = true;
+    try {
+      for (const rec of [...this.records.values()]) {
+        if (this.#isUnresolved(rec)) await this.reconcile(rec);
+      }
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  async reconcile(rec) {
+    if (!this.#isUnresolved(rec)) return;
+    try {
+      let spent = false;
+      if (rec.openNonce != null) {
+        const mined = await this.publicClient.getTransactionCount({
+          address: this.account.address,
+          blockTag: 'latest',
+        });
+        spent = Number(mined) > Number(rec.openNonce);
+      }
+      const receipt = await this.#findReceipt(rec);
+      const claimed = spent && !receipt ? await this.#readAirdrop('isClaimed', [rec.nullifier]) : null;
+      if (!this.#isUnresolved(rec)) return; // resubmitted or settled meanwhile
+      if (receipt) {
+        this.spentSeen.delete(rec.id);
+        this.#finalize(rec, receipt);
+        return;
+      }
+      if (!spent) return;
+      // The nonce went to another tx, so none of ours can land. Believe it only
+      // if that still holds a while later: behind a load balancer the node
+      // asked for receipts may lag the one asked for the nonce.
+      if (!this.spentSeen.has(rec.id)) this.spentSeen.set(rec.id, Date.now());
+      if (Date.now() - this.spentSeen.get(rec.id) < this.spentConfirmMs) return;
+      this.spentSeen.delete(rec.id);
+      rec.openNonce = null;
+      if (rec.state === 'unknown') {
+        rec.state = 'failed';
+        rec.error = claimed
+          ? 'nullifier has already been claimed on-chain via another route'
+          : 'the tx was dropped without being mined — please resubmit';
+      }
+      this.#save();
+      log('info', 'unresolved claim settled: its tx can no longer land', { id: rec.id, claimed });
+    } catch (e) {
+      log('debug', 'reconcile postponed', { id: rec.id, error: oneLine(e.shortMessage ?? e.message) });
+    }
+  }
 
   #readAirdrop(functionName, args) {
     return this.publicClient.readContract({
@@ -249,6 +361,7 @@ export class Relayer {
     if (!this.account) return;
     try {
       this.cachedBalanceWei = await this.publicClient.getBalance({ address: this.account.address });
+      this.balanceKnown = true;
     } catch (e) {
       log('warn', 'balance refresh failed', { error: oneLine(e.message) });
     }
@@ -259,7 +372,8 @@ export class Relayer {
   }
 
   needsDonations() {
-    return !this.config.dryRun && this.cachedBalanceWei < this.config.minRelayBalanceWei;
+    // An unread balance is not an empty one: every claim re-checks it anyway.
+    return !this.config.dryRun && this.balanceKnown && this.cachedBalanceWei < this.config.minRelayBalanceWei;
   }
 
   // ── simulation (used by the HTTP layer and dry-run) ─────────────────────
@@ -277,10 +391,10 @@ export class Relayer {
     try {
       const f = await this.publicClient.estimateFeesPerGas({ type: 'eip1559' });
       if (f?.maxFeePerGas) {
+        const prio = f.maxPriorityFeePerGas > 0n ? f.maxPriorityFeePerGas : parseGwei('0.005');
         return {
           maxFeePerGas: f.maxFeePerGas,
-          maxPriorityFeePerGas:
-            f.maxPriorityFeePerGas > 0n ? f.maxPriorityFeePerGas : parseGwei('0.005'),
+          maxPriorityFeePerGas: prio < f.maxFeePerGas ? prio : f.maxFeePerGas, // tip > cap is invalid
         };
       }
     } catch {
@@ -294,10 +408,17 @@ export class Relayer {
 
   #bumpFees(fees, attempt) {
     const scale = 10n + 3n * BigInt(attempt); // 1.0x, 1.3x, 1.6x, 1.9x
+    const cap = this.config.maxFeePerGasWei;
+    const clamp = (v) => (cap != null && v > cap ? cap : v);
     return {
-      maxFeePerGas: (fees.maxFeePerGas * scale) / 10n,
-      maxPriorityFeePerGas: (fees.maxPriorityFeePerGas * scale) / 10n,
+      maxFeePerGas: clamp((fees.maxFeePerGas * scale) / 10n),
+      maxPriorityFeePerGas: clamp((fees.maxPriorityFeePerGas * scale) / 10n),
     };
+  }
+
+  /** True if the network currently costs more than the operator agreed to pay. */
+  feesTooHigh(fees) {
+    return this.config.maxFeePerGasWei != null && fees.maxFeePerGas > this.config.maxFeePerGasWei;
   }
 
   /**
@@ -330,21 +451,22 @@ export class Relayer {
    * Enqueue a validated claim for free submission. Dedup must be handled by
    * the caller. Returns the record.
    *
-   * Throws (err.code === 'DUPLICATE_IN_FLIGHT') if a live (queued/pending)
-   * record for this nullifier already exists. This is the last-line guard
+   * Throws (err.code === 'DUPLICATE_IN_FLIGHT') if a live (queued/pending) or
+   * mined record for this nullifier already exists. This is the last-line guard
    * against the concurrent-POST race: two requests with the same proof can
    * both pass the caller's findByNullifier check before either enqueues
    * (awaits separate the check from the enqueue). Without this guard both
    * records would be broadcast and the loser would revert on-chain,
    * burning relay gas. enqueue() is synchronous, so this check is atomic.
    *
-   * A failed/unknown record is replaced. Its openNonce carries over, so the
-   * new attempt replaces any tx that could still land instead of joining it.
+   * A failed/unknown record is replaced. Its openNonce and tx hashes carry
+   * over, so the new attempt replaces any tx that could still land instead of
+   * joining it, and recognizes that tx if it lands after all.
    */
   enqueue(claim, calldata, sim) {
     const prev = this.findByNullifier(claim.nullifier);
-    if (prev && (prev.state === 'queued' || prev.state === 'pending')) {
-      const err = new Error('nullifier already queued/pending');
+    if (prev && (prev.state === 'queued' || prev.state === 'pending' || prev.state === 'mined')) {
+      const err = new Error('nullifier already queued/pending/mined');
       err.code = 'DUPLICATE_IN_FLIGHT';
       err.existingId = prev.id;
       err.existingState = prev.state;
@@ -364,10 +486,12 @@ export class Relayer {
       nonce: null,
       // Nonce at which a tx for this claim may still land; null if none can.
       openNonce: prev?.openNonce ?? null,
+      txHashes: prev?.openNonce != null ? [...prev.txHashes] : [], // every tx that may land
       rawTx: null, // signed tx, kept only while pending (crash recovery)
       blockNumber: null,
       gasUsed: null,
       effectiveGasPriceWei: null,
+      l1FeeWei: null,
       error: null,
       minedAt: null,
       needsDonations: false,
@@ -450,8 +574,20 @@ export class Relayer {
       } catch (e) {
         return this.#failTransient(rec, e, 'nonce lookup');
       }
-      if (Number(mined) > Number(rec.openNonce)) rec.openNonce = null;
-      else nonce = Number(rec.openNonce);
+      if (Number(mined) <= Number(rec.openNonce)) {
+        nonce = Number(rec.openNonce);
+      } else {
+        let receipt;
+        try {
+          receipt = await rpcRetry(() => this.#findReceipt(rec), 'receipt lookup');
+        } catch (e) {
+          return this.#failTransient(rec, e, 'receipt lookup');
+        }
+        if (receipt?.status === 'success') return this.#finalize(rec, receipt);
+        if (receipt) this.#accountGas(rec, receipt); // the earlier tx reverted
+        rec.openNonce = null;
+        rec.txHashes = [];
+      }
     }
     const reusingNonce = nonce !== null;
 
@@ -466,6 +602,8 @@ export class Relayer {
       return this.#failTransient(rec, e, 'claim state check');
     }
     if (claimed) {
+      const receipt = await this.#findReceipt(rec).catch(() => null);
+      if (receipt) return this.#finalize(rec, receipt); // our own earlier tx landed
       rec.state = 'failed';
       rec.error = 'nullifier has already been claimed on-chain';
       this.#save();
@@ -483,6 +621,17 @@ export class Relayer {
       fees0 = await this.#currentFees();
     } catch (e) {
       return this.#failTransient(rec, e, 'fee estimation');
+    }
+    if (this.feesTooHigh(fees0)) {
+      rec.state = 'failed';
+      rec.error =
+        "network fees are above this relay's limit — the claim was NOT submitted and no gas was spent; please resubmit later";
+      this.#save();
+      log('warn', 'network fees above MAX_FEE_GWEI — claim not submitted', {
+        id: rec.id,
+        maxFeePerGasGwei: formatGwei(fees0.maxFeePerGas),
+      });
+      return;
     }
     let gas;
     try {
@@ -519,6 +668,7 @@ export class Relayer {
       return this.#failTransient(rec, e, 'balance lookup');
     }
     this.cachedBalanceWei = balance;
+    this.balanceKnown = true;
     const worstCost = gas * this.#bumpFees(fees0, MAX_FEE_ESCALATIONS).maxFeePerGas;
     if (balance < worstCost + RESERVE_WEI) {
       rec.state = 'failed';
@@ -555,20 +705,22 @@ export class Relayer {
         nonce,
       });
       const hash = keccak256(rawTx);
-      const before = { txHash: rec.txHash, rawTx: rec.rawTx, attempts: rec.attempts };
+      const before = { txHash: rec.txHash, txHashes: rec.txHashes, rawTx: rec.rawTx, attempts: rec.attempts };
 
       rec.state = 'pending';
       rec.txHash = hash;
+      rec.txHashes = [...rec.txHashes, hash];
       rec.rawTx = rawTx;
       rec.nonce = String(nonce);
       rec.openNonce = String(nonce);
       rec.attempts = attempt + 1;
       this.#save(true); // MUST be on disk before the tx can reach the network
 
+      let outcome = 'sent';
       try {
         await this.walletClient.sendRawTransaction({ serializedTransaction: rawTx });
       } catch (e) {
-        const outcome = sendOutcome(e);
+        outcome = sendOutcome(e);
         const error = oneLine(e.shortMessage ?? e.message);
         if (outcome === 'rejected') {
           Object.assign(rec, before); // this tx does not exist on the network
@@ -582,8 +734,11 @@ export class Relayer {
             return;
           }
           this.#save(true);
-          log('warn', 'replacement tx rejected — trying again', { id: rec.id, attempt, error: oneLine(e.message) });
-          continue;
+          log('warn', 'replacement tx rejected — still waiting for the earlier one', {
+            id: rec.id,
+            attempt,
+            error: oneLine(e.message),
+          });
         }
         if (outcome === 'maybe') {
           log('warn', 'broadcast outcome unclear — waiting for the tx as if it was sent', {
@@ -594,69 +749,25 @@ export class Relayer {
         }
       }
 
-      log('info', 'claim tx broadcast', {
-        id: rec.id,
-        txHash: hash,
-        attempt: attempt + 1,
-        maxFeePerGasGwei: formatGwei(fees.maxFeePerGas),
-      });
-
-      try {
-        const receipt = await this.publicClient.waitForTransactionReceipt({
-          hash,
-          timeout: RECEIPT_TIMEOUT_MS,
-          pollingInterval: 1_000,
+      if (outcome !== 'rejected') {
+        log('info', 'claim tx broadcast', {
+          id: rec.id,
+          txHash: hash,
+          attempt: attempt + 1,
+          maxFeePerGasGwei: formatGwei(fees.maxFeePerGas),
         });
-        this.#finalize(rec, receipt);
-        return;
-      } catch {
-        // The watched hash didn't confirm in time — but an earlier same-nonce
-        // tx may have landed instead. Check the chain before paying to bump.
-        let claimedAnyway = false;
-        try {
-          claimedAnyway = await this.#readAirdrop('isClaimed', [rec.nullifier]);
-        } catch { /* RPC hiccup — assume not claimed, keep escalating */ }
-        if (claimedAnyway === true) {
-          rec.state = 'unknown';
-          rec.rawTx = null;
-          rec.error =
-            'nullifier is now claimed on-chain, but which tx confirmed is ambiguous (same-nonce replacements raced, or the claim landed via another route) — look up this nonce on basescan';
-          this.#save();
-          log('info', 'nullifier claimed while waiting — stopped escalating', {
-            id: rec.id,
-            nonce,
-            nullifier: rec.nullifier,
-          });
-          return;
-        }
-        if (attempt < MAX_FEE_ESCALATIONS) {
-          log('warn', 'tx not confirmed in time — escalating fees', { id: rec.id, txHash: hash });
-          continue;
-        }
-        rec.state = 'unknown';
-        rec.rawTx = null;
-        rec.error =
-          'tx not confirmed after fee escalations — it may still land; check the nullifier on-chain (isClaimed) before retrying';
-        this.#save();
-        log('warn', 'claim ended unknown after escalations', { id: rec.id, txHash: hash });
-        return;
+      }
+
+      const receipt = await this.#waitForReceipt(rec);
+      if (receipt) return this.#finalize(rec, receipt);
+
+      // Don't pay to bump a claim that landed via another route meanwhile.
+      const claimedAnyway = await this.#readAirdrop('isClaimed', [rec.nullifier]).catch(() => false);
+      if (claimedAnyway === true) {
+        return this.#markUnknown(rec, 'nullifier is now claimed on-chain, but the relay has no receipt for its own tx yet');
       }
     }
-
-    // Loop exhausted without a terminal state (e.g. every fee-bump replacement
-    // was rejected because the original tx already mined). Never leave a
-    // record stuck in 'pending' — recovery only runs at boot.
-    if (!TERMINAL_STATES.has(rec.state)) {
-      rec.state = 'unknown';
-      rec.rawTx = null;
-      rec.error =
-        'fee-bump replacements were rejected after the receipt wait — the original tx may still have landed; check the nullifier on-chain (isClaimed) before retrying';
-      this.#save();
-      log('warn', 'escalation loop exhausted with non-terminal state', {
-        id: rec.id,
-        txHash: rec.txHash,
-      });
-    }
+    this.#markUnknown(rec, 'tx not confirmed after fee escalations');
   }
 
   /**
@@ -679,17 +790,28 @@ export class Relayer {
     });
   }
 
-  #finalize(rec, receipt) {
-    rec.blockNumber = receipt.blockNumber ? receipt.blockNumber.toString() : null;
+  /**
+   * Mined and reverted receipts both burn real gas — account for both and
+   * advance the persisted lifetime total (survives pruning and restarts).
+   * Base also charges an L1 data fee on top of gasUsed × price.
+   */
+  #accountGas(rec, receipt) {
     rec.gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : null;
     rec.effectiveGasPriceWei = receipt.effectiveGasPrice ? receipt.effectiveGasPrice.toString() : null;
+    rec.l1FeeWei = receipt.l1Fee ? receipt.l1Fee.toString() : null;
+    const spentWei =
+      BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0) + BigInt(rec.l1FeeWei ?? 0);
+    this.gasSpentWei += spentWei;
+    this.store.data.totalGasSpentWei = this.gasSpentWei.toString();
+    return spentWei;
+  }
+
+  #finalize(rec, receipt) {
+    rec.blockNumber = receipt.blockNumber ? receipt.blockNumber.toString() : null;
     rec.txHash = receipt.transactionHash;
     rec.rawTx = null;
     rec.openNonce = null; // the nonce is spent
-    // Mined and reverted receipts both burn real gas — account for both and
-    // advance the persisted lifetime total (survives pruning and restarts).
-    this.gasSpentWei += BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0);
-    this.store.data.totalGasSpentWei = this.gasSpentWei.toString();
+    const spentWei = this.#accountGas(rec, receipt);
     if (receipt.status === 'success') {
       rec.state = 'mined';
       rec.minedAt = new Date().toISOString();
@@ -699,7 +821,7 @@ export class Relayer {
         txHash: rec.txHash,
         recipient: rec.recipient,
         gasUsed: rec.gasUsed,
-        gasEth: formatEther(BigInt(rec.gasUsed ?? 0) * BigInt(rec.effectiveGasPriceWei ?? 0)),
+        gasEth: formatEther(spentWei),
       });
     } else {
       rec.state = 'failed';
@@ -708,14 +830,14 @@ export class Relayer {
       log('error', 'claim tx reverted on-chain (gas burned)', { id: rec.id, txHash: rec.txHash });
     }
     this.#save(true); // terminal state — persist synchronously
-    this.#prune();
   }
 
+  /** Drop the oldest settled records over the cap; never live or unresolved ones. */
   #prune() {
     if (this.records.size <= MAX_PERSISTED_RECORDS) return;
     for (const [id, rec] of this.records) {
       if (this.records.size <= MAX_PERSISTED_RECORDS) break;
-      if (TERMINAL_STATES.has(rec.state)) {
+      if (TERMINAL_STATES.has(rec.state) && !(rec.openNonce != null && this.#isUnresolved(rec))) {
         if (this.byNullifier.get(rec.nullifier) === id) this.byNullifier.delete(rec.nullifier);
         this.records.delete(id);
       }
@@ -723,7 +845,8 @@ export class Relayer {
   }
 
   #save(immediate = false) {
-    this.store.data.submissions = [...this.records.values()].slice(-MAX_PERSISTED_RECORDS);
+    this.#prune();
+    this.store.data.submissions = [...this.records.values()];
     if (immediate) {
       // Crash-safety: broadcast state (txHash/nonce) and terminal states must
       // hit disk synchronously — the 200ms debounce leaves a window where a

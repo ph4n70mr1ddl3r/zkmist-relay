@@ -12,7 +12,7 @@ import http from 'node:http';
 import { createPublicClient, createWalletClient, http as httpTransport, formatEther, formatGwei } from 'viem';
 import { base } from 'viem/chains';
 import { loadEnvFile, loadConfig } from './config.js';
-import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff, isProxyPeer } from './util.js';
+import { setLogLevel, log, oneLine, jsonSafe, httpError, clientIpFromXff, isProxyPeer, rateLimitKey } from './util.js';
 import { JsonStore } from './store.js';
 import { DonationTracker } from './donations.js';
 import { Relayer } from './relayer.js';
@@ -196,7 +196,7 @@ function requestIp(req) {
     // proxy that forwards the client's header untouched cannot be abused to
     // mint fresh keys or inject garbage keys.
     const xffIp = clientIpFromXff(req.headers['x-forwarded-for']);
-    if (xffIp) return { key: xffIp, shared: false };
+    if (xffIp) return { key: rateLimitKey(xffIp), shared: false };
     // Arrived from the proxy but WITHOUT a usable XFF hop (misconfigured
     // proxy, health probe): the key is the PROXY's socket address standing
     // in for many distinct clients — the one case that warrants the shared
@@ -206,7 +206,7 @@ function requestIp(req) {
   // Direct connection (TRUST_PROXY=0, or a client bypassing the proxy): the
   // socket address uniquely identifies THIS client, so it gets the normal
   // per-IP budget — never the shared-bucket multiplier.
-  return { key: peer, shared: false };
+  return { key: rateLimitKey(peer), shared: false };
 }
 
 function readViewContract(functionName, args = undefined) {
@@ -393,6 +393,7 @@ async function handleClaimPost(req, res) {
   // Dedup by nullifier (idempotent replays).
   const existing = relayer.findByNullifier(claim.nullifier);
   if (existing) {
+    await relayer.reconcile(existing); // its tx may have landed since we last looked
     if (existing.state === 'mined') {
       send(res, 200, {
         duplicate: true,
@@ -473,6 +474,12 @@ async function handleClaimPost(req, res) {
     throw httpError(422, sim.reason, { hint: 'run `zkmist verify <proof.json>` locally to debug' });
   }
 
+  if (!config.dryRun && relayer.feesTooHigh(sim.fees)) {
+    throw httpError(503, "network fees are above this relay's limit right now — please resubmit later", {
+      retryAfterSeconds: 600,
+    });
+  }
+
   const maxFeeGwei = Number(formatGwei(sim.fees.maxFeePerGas));
   const estCostEth = Number(formatEther(sim.gasEstimate * sim.fees.maxFeePerGas));
 
@@ -499,7 +506,7 @@ async function handleClaimPost(req, res) {
   } catch (e) {
     if (e?.code === 'DUPLICATE_IN_FLIGHT') {
       // Lost the concurrent-submission race: an identical proof is already
-      // queued/pending — treat exactly like an idempotent replay.
+      // queued/pending (or just mined) — treat like an idempotent replay.
       const existing = relayer.getRecord(e.existingId);
       send(res, 200, {
         duplicate: true,
@@ -507,7 +514,7 @@ async function handleClaimPost(req, res) {
         state: existing?.state ?? e.existingState,
         queueDepth: relayer.stats().queueDepth,
         txHash: existing?.txHash ?? null,
-        message: 'this nullifier is already in the relay queue (concurrent submission detected)',
+        message: 'this nullifier is already being handled by the relay (concurrent submission detected)',
       });
       return;
     }
@@ -534,10 +541,14 @@ async function handleClaimPost(req, res) {
 
 // ── HTML landing (for humans) ──────────────────────────────────────────────
 
-function landingHtml(status) {
+function landingHtml() {
   const addr = config.relayAddress ?? 'DRY-RUN (no wallet configured)';
-  const bal = status?.relay?.balanceEth != null ? status.relay.balanceEth : '?';
-  const needs = status?.relay?.needsDonations ? '⚠️ LOW — please donate' : '✅ funded';
+  const bal = relayer.balanceKnown ? formatEther(relayer.getBalanceWei()) : '?';
+  const needs = !relayer.balanceKnown
+    ? '❔ balance temporarily unavailable'
+    : relayer.needsDonations()
+      ? '⚠️ LOW — please donate'
+      : '✅ funded';
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZKMist Free Claim Relay</title>
@@ -625,7 +636,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (path === '/' || path === '/donate' || path === '/index.html') {
         if (req.method === 'GET' && (req.headers.accept ?? '').includes('text/html')) {
-          const html = landingHtml(await handleStatus().catch(() => null));
+          const html = landingHtml();
           sendHtml(res, 200, html);
           status = 200;
           return;
@@ -675,9 +686,9 @@ const server = http.createServer(async (req, res) => {
           balanceEth: Number(formatEther(balance)),
           needsDonations: relayer.needsDonations(),
           howTo: [
-            'Send native ETH on Base to donationAddress from any wallet or contract — no permission needed.',
+            'Send native ETH on Base to donationAddress — no permission needed.',
             'The relay wallet pays claim gas directly from its balance; your donation funds free claims.',
-            'Every donation ≥ 1 wei of ETH is recorded in GET /api/donors with its tx hash.',
+            'Direct transfers are listed in GET /api/donors with their tx hash. ETH sent by a smart-contract wallet or another contract counts toward the balance, but is not listed there.',
           ],
           notes: [
             'Native ETH only — ERC-20 tokens sent here cannot pay gas and will not be auto-tracked.',
