@@ -97,6 +97,7 @@ function makeClients({ sendFailsAfterFirst = false, receiptMode = 'timeout', cla
 
 function makeRelayer(clients, store) {
   return new Relayer({
+    rpcRetryDelayMs: 5,
     publicClient: clients.publicClient,
     walletClient: clients.walletClient,
     account: ACCOUNT,

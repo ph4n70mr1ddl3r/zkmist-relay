@@ -176,7 +176,12 @@ test('live mode: claims are mined end to end; an outage is a 503 and never leaks
   assert.equal(outage.body.hint, undefined, 'a valid proof must not be blamed');
 
   node.down.add('eth_call');
-  await until(async () => (await fetch(url('/api/status'))).status === 503, () => 'status outage');
+  const dark = await until(async () => {
+    const res = await fetch(url('/api/status'));
+    const s = await res.json();
+    return s.airdrop === null && { ...s, status: res.status };
+  }, () => 'status outage');
+  assert.deepEqual([dark.status, dark.rpcHealthy, dark.relay.stats.mined], [200, false, 2], "the relay's own state stays visible");
   await until(async () => log.includes('airdrop state fetch failed'), () => 'outage log');
   const landing = await (await fetch(url('/'), { headers: { accept: 'text/html' } })).text();
   assert.ok(landing.includes('0.1 ETH'), 'the last known balance is still shown during an outage');
@@ -412,6 +417,9 @@ test('a burst of status requests shares one upstream read; slash-filled paths ar
   const codes = await Promise.all(Array.from({ length: 40 }, () => fetch(relay.url(crafted)).then((r) => r.status)));
   assert.ok(codes.every((c) => c === 404));
   assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started}ms`); // was over 4s
+  const lines = () => relay.log.split('\n').filter((l) => l.includes('GET /a//'));
+  await until(async () => lines().length === 40, () => 'request log');
+  assert.ok(lines().every((l) => l.length < 400), 'long paths are cut in the log');
 });
 
 test('DRY_RUN never asks for donations, even with a key set', { timeout: 30_000 }, async (t) => {
@@ -455,6 +463,34 @@ test('claims arriving together cannot overfill the queue', { timeout: 30_000 }, 
   );
   assert.equal(codes.filter((c) => c === 202).length, 3, codes.join()); // one in progress, two waiting
   assert.equal(codes.filter((c) => c === 429).length, 7, codes.join());
+});
+
+test('a duplicate says whom the claim pays, and warns if the new proof names someone else', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node, { RATE_MAX: '50' });
+  const post = async (recipient) => {
+    const body = JSON.stringify({ ...proofFor(1), recipient });
+    return (await fetch(relay.url('/api/claim'), { method: 'POST', body })).json();
+  };
+  const [A, B] = ['0x' + '11'.repeat(20), '0x' + '33'.repeat(20)];
+  let release;
+  const held = new Promise((r) => (release = r));
+  let simulations = 0;
+  node.onCall = async (method) => {
+    if (method === 'eth_estimateGas' && ++simulations > 1) await held; // keeps the claim queued
+  };
+  const first = await post(A);
+  const check = (reply, state, warned) => {
+    assert.deepEqual([reply.duplicate, reply.id, reply.state, reply.recipient, reply.statusUrl], [true, first.id, state, A, first.statusUrl]);
+    if (warned) assert.match(reply.note, new RegExp(`NOT used.*${B}.*${A}`));
+    else assert.equal(reply.note, undefined);
+  };
+  check(await post(A), 'queued', false);
+  check(await post(B), 'queued', true);
+  release();
+  await until(async () => (await (await fetch(relay.url(first.statusUrl))).json()).state === 'mined', () => 'mined\n' + relay.log);
+  check(await post(A), 'mined', false);
+  check(await post(B), 'mined', true);
 });
 
 test('429 and 503 say when to try again, in the header too', { timeout: 30_000 }, async (t) => {

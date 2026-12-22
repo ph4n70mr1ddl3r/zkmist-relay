@@ -33,6 +33,7 @@ import {
 const RELAY_VERSION = '1.0.0';
 const MAX_BODY_BYTES = 64 * 1024;
 const BODY_TIMEOUT_MS = 10_000;
+const MAX_LOGGED_PATH = 200; // a client may send one of many kilobytes
 const RPC_RETRY_AFTER_S = 30; // what a client is told to wait when the RPC doesn't answer
 
 // ── bootstrap ──────────────────────────────────────────────────────────────
@@ -43,7 +44,7 @@ setLogLevel(config.logLevel);
 // Per-request RPC timeout. Base RPCs answer in well under a couple of
 // seconds even when busy; 8s per attempt × 3 attempts (retryCount 2) bounds
 // a HANGING provider's first-failure latency to ~25s instead of ~60s+, after
-// which the airdrop-state negative cache serves instant 503s. Legit slow
+// which /api/status answers from its cache of the failure. Legit slow
 // calls (full-block donation scans, broadcasts, receipt polls — each poll is
 // its own request) still have ample headroom.
 const transport = httpTransport(config.rpcUrl, { timeout: 8_000, retryCount: 2 });
@@ -300,73 +301,12 @@ function balanceFields() {
   return { balanceWei: wei?.toString() ?? null, balanceEth: wei === null ? null : Number(formatEther(wei)) };
 }
 
-// Cached airdrop chain-state (TTL ~6s) so polling /api/status stays cheap.
-// FAILURES are negative-cached for the same window, and concurrent misses
-// share a single in-flight fetch: during an RPC outage a poller burst
-// collapses into ONE upstream attempt batch per window (a hanging eth_call
-// would otherwise be re-issued per request — up to 9 hanging attempts per
-// status request) and callers get an immediate 503 instead of hanging for
-// the full transport retry cycle.
-let airdropCache = { at: 0, data: null, failedAt: 0 };
-let airdropFetch = null; // single-flight handle
-const AIRDROP_STATE_TTL_MS = 6000;
-
-function airdropUnavailable() {
-  return httpError(503, 'RPC temporarily unavailable — airdrop state unavailable; try again shortly');
-}
-
-async function fetchAirdropState() {
-  // Timestamps are taken at COMPLETION, not start: a hanging fetch can take
-  // the full transport retry cycle (~60s), and a start-stamped TTL would be
-  // expired before the result/failure ever lands, defeating the collapse.
-  try {
-    const [windowOpen, totalClaims, remaining] = await Promise.all([
-      readViewContract('isClaimWindowOpen'),
-      readViewContract('totalClaims'),
-      readViewContract('claimsRemaining'),
-    ]);
-    noteWindow(windowOpen);
-    const data = {
-      address: AIRDROP_ADDRESS,
-      token: ZKM_TOKEN_ADDRESS,
-      merkleRoot: MERKLE_ROOT,
-      claimWindowOpen: windowOpen,
-      totalClaims: totalClaims.toString(),
-      claimsRemaining: remaining.toString(),
-      claimAmountWei: CLAIM_AMOUNT_WEI.toString(),
-      claimDeadlineTs: CLAIM_DEADLINE_TS.toString(),
-      claimDeadlineIso: new Date(Number(CLAIM_DEADLINE_TS) * 1000).toISOString(),
-    };
-    airdropCache = { at: Date.now(), data, failedAt: 0 };
-    return data;
-  } catch (e) {
-    airdropCache = { at: 0, data: null, failedAt: Date.now() };
-    log('warn', 'airdrop state fetch failed — negative-cached as 503 for one TTL window', {
-      error: oneLine(e.message),
-    });
-    throw airdropUnavailable();
-  }
-}
-
-async function airdropState() {
-  const now = Date.now();
-  if (airdropCache.data && now - airdropCache.at < AIRDROP_STATE_TTL_MS) return airdropCache.data;
-  if (now - airdropCache.failedAt < AIRDROP_STATE_TTL_MS) {
-    const err = airdropUnavailable();
-    err.quiet = true; // collapsed repeat — router skips the per-request error+stack log
-    throw err;
-  }
-  if (!airdropFetch) {
-    airdropFetch = fetchAirdropState().finally(() => {
-      airdropFetch = null;
-    });
-  }
-  return airdropFetch;
-}
-
 /**
- * Cache a never-rejecting fetch for ttlMs, counted from its COMPLETION (see
- * fetchAirdropState). Concurrent misses share one upstream call.
+ * Cache a never-rejecting fetch for ttlMs, so that polling /api/status stays
+ * cheap. Failures (null/false) are cached too, and concurrent misses share one
+ * upstream call: during an RPC outage a burst of requests costs ONE attempt per
+ * window. The window starts at COMPLETION: a hanging fetch can outlast it, and
+ * would otherwise be stale on arrival.
  */
 function cached(ttlMs, fetchValue) {
   let at = 0;
@@ -384,6 +324,32 @@ function cached(ttlMs, fetchValue) {
   };
 }
 
+/** Airdrop state on the chain; null while the RPC doesn't answer. */
+const airdropState = cached(6000, async () => {
+  try {
+    const [windowOpen, totalClaims, remaining] = await Promise.all([
+      readViewContract('isClaimWindowOpen'),
+      readViewContract('totalClaims'),
+      readViewContract('claimsRemaining'),
+    ]);
+    noteWindow(windowOpen);
+    return {
+      address: AIRDROP_ADDRESS,
+      token: ZKM_TOKEN_ADDRESS,
+      merkleRoot: MERKLE_ROOT,
+      claimWindowOpen: windowOpen,
+      totalClaims: totalClaims.toString(),
+      claimsRemaining: remaining.toString(),
+      claimAmountWei: CLAIM_AMOUNT_WEI.toString(),
+      claimDeadlineTs: CLAIM_DEADLINE_TS.toString(),
+      claimDeadlineIso: new Date(Number(CLAIM_DEADLINE_TS) * 1000).toISOString(),
+    };
+  } catch (e) {
+    log('warn', 'airdrop state fetch failed — /api/status shows it as null for now', { error: oneLine(e.message) });
+    return null;
+  }
+});
+
 const currentFeesPublic = cached(6000, () => publicClient.estimateFeesPerGas({ type: 'eip1559' }).catch(() => null));
 
 // RPC liveness probe, TTL-cached (~4s): /api/status is publicly pollable, so
@@ -394,17 +360,17 @@ const checkRpcHealth = cached(4000, () => publicClient.getBlockNumber().then(() 
 // ── routes ─────────────────────────────────────────────────────────────────
 
 async function handleStatus() {
-  const airdrop = await airdropState();
-  const fees = await currentFeesPublic();
+  // In an RPC outage the relay's own state must stay visible: that is when the
+  // operator needs it. Read side by side, or a hanging RPC would add up.
+  const [airdrop, fees, rpcAnswers] = await Promise.all([airdropState(), currentFeesPublic(), checkRpcHealth()]);
   const donations = tracker.totals();
-  const rpcHealthy = await checkRpcHealth();
   const estGas = 404_000n; // documented full-claim tx gas
   return {
     name: 'zkmist-relay',
     version: RELAY_VERSION,
     chain: { id: CHAIN_ID, name: CHAIN_NAME },
     dryRun: config.dryRun,
-    rpcHealthy,
+    rpcHealthy: rpcAnswers && airdrop !== null,
     airdrop,
     relay: {
       address: config.dryRun ? null : config.relayAddress,
@@ -452,6 +418,27 @@ function queueFull() {
   return err;
 }
 
+/**
+ * Answer to a claim whose nullifier the relay already handles. Says whom that
+ * claim pays: the proof just posted may name someone else, and is not used.
+ */
+function sendDuplicate(res, claim, rec, message) {
+  send(res, 200, {
+    duplicate: true,
+    id: rec.id,
+    state: rec.state,
+    recipient: rec.recipient,
+    queueDepth: relayer.stats().queueDepth,
+    txHash: rec.txHash,
+    ...(rec.txHash ? { txUrl: BASESCAN_TX_URL + rec.txHash } : {}),
+    message,
+    ...(rec.recipient !== claim.recipient
+      ? { note: `the proof you just sent was NOT used: it names ${claim.recipient}, but an earlier submission of this claim pays ${rec.recipient}` }
+      : {}),
+    statusUrl: '/api/claim/' + rec.id,
+  });
+}
+
 async function acceptClaim(req, res) {
   // Cheap load-shedding BEFORE parsing the body or touching the RPC — a full
   // queue or an unfunded relay can't serve anyone, so say so immediately.
@@ -487,25 +474,11 @@ async function acceptClaim(req, res) {
   if (existing) {
     await relayer.reconcile(existing); // its tx may have landed since we last looked
     if (existing.state === 'mined') {
-      send(res, 200, {
-        duplicate: true,
-        id: existing.id,
-        state: existing.state,
-        txHash: existing.txHash,
-        txUrl: BASESCAN_TX_URL + existing.txHash,
-        message: 'this nullifier was already relayed and mined',
-      });
+      sendDuplicate(res, claim, existing, 'this nullifier was already relayed and mined');
       return;
     }
     if (existing.state === 'queued' || existing.state === 'pending') {
-      send(res, 200, {
-        duplicate: true,
-        id: existing.id,
-        state: existing.state,
-        queueDepth: relayer.stats().queueDepth,
-        txHash: existing.txHash,
-        message: 'this nullifier is already in the relay queue',
-      });
+      sendDuplicate(res, claim, existing, 'this nullifier is already in the relay queue');
       return;
     }
     // failed/unknown → only allow a fresh attempt if the nullifier is unspent.
@@ -528,6 +501,7 @@ async function acceptClaim(req, res) {
         state: existing.state,
         claimedOnChain: true,
         message: 'this nullifier is spent on-chain; the claim happened (possibly via another route)',
+        statusUrl: '/api/claim/' + existing.id,
       });
       return;
     }
@@ -600,15 +574,7 @@ async function acceptClaim(req, res) {
     if (e?.code === 'DUPLICATE_IN_FLIGHT') {
       // Lost the concurrent-submission race: an identical proof is already
       // queued/pending (or just mined) — treat like an idempotent replay.
-      const existing = relayer.getRecord(e.existingId);
-      send(res, 200, {
-        duplicate: true,
-        id: e.existingId,
-        state: existing?.state ?? e.existingState,
-        queueDepth: relayer.stats().queueDepth,
-        txHash: existing?.txHash ?? null,
-        message: 'this nullifier is already being handled by the relay (concurrent submission detected)',
-      });
+      sendDuplicate(res, claim, relayer.getRecord(e.existingId), 'this nullifier is already being handled by the relay (concurrent submission detected)');
       return;
     }
     if (e?.code === 'QUEUE_FULL') throw queueFull(); // filled up while this claim was being checked
@@ -884,8 +850,8 @@ const server = http.createServer(async (req, res) => {
     const failure = errorResponse(e); // hides internal errors; they are logged, redacted, instead
     status = failure.status;
     if (status === 503) failure.payload.retryAfterSeconds ??= RPC_RETRY_AFTER_S;
-    if (status >= 500 && !e.quiet) {
-      log('error', 'request failed', { path, error: oneLine(e.message), stack: oneLine(e.stack) });
+    if (status >= 500) {
+      log('error', 'request failed', { path: path.slice(0, MAX_LOGGED_PATH), error: oneLine(e.message), stack: oneLine(e.stack) });
     }
     send(res, status, failure.payload);
     if (e.destroyAfterResponse) {
@@ -896,7 +862,7 @@ const server = http.createServer(async (req, res) => {
     }
   } finally {
     // PRIVACY: method + path + status only. No IPs, no bodies, no headers.
-    log('info', `${req.method} ${path} -> ${status}`, { ms: Date.now() - started });
+    log('info', `${req.method} ${path.slice(0, MAX_LOGGED_PATH)} -> ${status}`, { ms: Date.now() - started });
   }
 });
 

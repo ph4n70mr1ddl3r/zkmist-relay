@@ -156,30 +156,6 @@ const RPC_RETRY_DELAY_MS = 1_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Retry a READ-ONLY RPC call a few times: a transient blip (load-balancer
- * hiccup, provider rate limit, reconnect) must not permanently fail an
- * otherwise-validated claim. Idempotent reads only — never sendTransaction.
- * Throws a descriptive error once all attempts are exhausted. An error that
- * `isFinal` accepts is a real answer, not a blip: rethrown as is, at once.
- */
-async function rpcRetry(fn, label, isFinal = () => false) {
-  let lastErr;
-  for (let attempt = 1; attempt <= RPC_RETRY_ATTEMPTS; attempt++) {
-    try {
-      return await fn();
-    } catch (e) {
-      if (isFinal(e)) throw e;
-      lastErr = e;
-      if (attempt < RPC_RETRY_ATTEMPTS) await sleep(RPC_RETRY_DELAY_MS);
-    }
-  }
-  throw new Error(
-    `transient RPC failure (${label}) after ${RPC_RETRY_ATTEMPTS} attempts: ` +
-      oneLine(lastErr?.shortMessage ?? lastErr?.message)
-  );
-}
-
 export class Relayer {
   /**
    * @param {object} opts
@@ -195,6 +171,7 @@ export class Relayer {
    * @param {number} [opts.outagePauseMs] pause of the queue after an RPC outage hit a claim
    * @param {number} [opts.outageGiveUpMs] how long an outage may hold a claim before it fails
    * @param {number} [opts.stuckRetryMs] pause after the first idle retry of a stuck claim
+   * @param {number} [opts.rpcRetryDelayMs] pause between attempts of a failed RPC read
    */
   constructor({
     publicClient,
@@ -209,6 +186,7 @@ export class Relayer {
     outagePauseMs = OUTAGE_PAUSE_MS,
     outageGiveUpMs = OUTAGE_GIVE_UP_MS,
     stuckRetryMs = STUCK_RETRY_MS,
+    rpcRetryDelayMs = RPC_RETRY_DELAY_MS,
   }) {
     this.publicClient = publicClient;
     this.walletClient = walletClient;
@@ -222,6 +200,7 @@ export class Relayer {
     this.outagePauseMs = outagePauseMs;
     this.outageGiveUpMs = outageGiveUpMs;
     this.stuckRetryMs = stuckRetryMs;
+    this.rpcRetryDelayMs = rpcRetryDelayMs;
     this.stuckRetry = { at: 0, pause: stuckRetryMs }; // earliest next idle retry (see retryStuck)
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
@@ -240,6 +219,7 @@ export class Relayer {
     /** @type {Map<string, number>} id -> when the receipt of a mined claim was first found missing */
     this.missingSince = new Map();
     this.closedSince = null; // when reconcile first saw the claim window closed
+    this.lastSentAt = 0; // highest sentAt given out (see #sendStamp)
     this.nonceFloor = { nonce: 0, at: 0 }; // first nonce known to be unspent (see #noteSpent)
 
     if (!Array.isArray(this.store.data.submissions)) this.store.data.submissions = [];
@@ -250,6 +230,7 @@ export class Relayer {
     for (const rec of this.store.data.submissions) {
       if (!rec || typeof rec.id !== 'string' || typeof rec.nullifier !== 'string') continue;
       this.records.set(rec.id, rec);
+      this.lastSentAt = Math.max(this.lastSentAt, rec.sentAt ?? 0);
       // Ledgers from older versions have no openNonce: an interrupted or
       // unresolved tx may still land at the nonce it was sent with.
       if (rec.openNonce === undefined) {
@@ -581,6 +562,36 @@ export class Relayer {
     log('info', 'unresolved claim settled: the claim window has closed', { id: rec.id, claimed });
   }
 
+  /**
+   * Retry a READ-ONLY RPC call a few times: a transient blip (load-balancer
+   * hiccup, provider rate limit, reconnect) must not permanently fail an
+   * otherwise-validated claim. Idempotent reads only — never sendTransaction.
+   * Throws a descriptive error once all attempts are exhausted. An error that
+   * `isFinal` accepts is a real answer, not a blip: rethrown as is, at once.
+   */
+  async #rpcRetry(fn, label, isFinal = () => false) {
+    let lastErr;
+    for (let attempt = 1; attempt <= RPC_RETRY_ATTEMPTS; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (isFinal(e)) throw e;
+        lastErr = e;
+        if (attempt < RPC_RETRY_ATTEMPTS) await sleep(this.rpcRetryDelayMs);
+      }
+    }
+    throw new Error(
+      `transient RPC failure (${label}) after ${RPC_RETRY_ATTEMPTS} attempts: ` +
+        oneLine(lastErr?.shortMessage ?? lastErr?.message)
+    );
+  }
+
+  /** Time of a broadcast, strictly increasing, so that the order of two is always known. */
+  #sendStamp() {
+    this.lastSentAt = Math.max(Date.now(), this.lastSentAt + 1);
+    return this.lastSentAt;
+  }
+
   /** A tx at this nonce was seen mined, so the next free one is higher. */
   #noteSpent(nonce) {
     const next = Number(nonce) + 1;
@@ -650,7 +661,7 @@ export class Relayer {
     } catch {
       /* fall through to block-based estimate */
     }
-    const block = await rpcRetry(() => this.publicClient.getBlock({ blockTag: 'latest' }), 'fee estimation');
+    const block = await this.#rpcRetry(() => this.publicClient.getBlock({ blockTag: 'latest' }), 'fee estimation');
     const base = block.baseFeePerGas ?? parseGwei('0.05');
     const prio = parseGwei('0.005');
     return { maxFeePerGas: base * 2n + prio, maxPriorityFeePerGas: prio };
@@ -767,6 +778,7 @@ export class Relayer {
       sender: prev?.openNonce != null ? (prev.sender ?? null) : null, // wallet that nonce belongs to
       txHashes: prev?.openNonce != null ? [...prev.txHashes] : [], // every tx that may land
       openFees: prev?.openNonce != null ? (prev.openFees ?? null) : null, // fees of the last tx sent at openNonce
+      sentAt: prev?.openNonce != null ? (prev.sentAt ?? null) : null, // when that tx was sent (see #sendStamp)
       // Whom the carried-over txs pay: a resubmitted proof may name someone else.
       txRecipients:
         prev?.openNonce != null
@@ -872,7 +884,7 @@ export class Relayer {
   async #receiptOfSpentNonce(rec) {
     const deadline = Date.now() + this.spentConfirmMs;
     for (;;) {
-      const receipt = await rpcRetry(() => this.#findReceipt(rec), 'receipt lookup');
+      const receipt = await this.#rpcRetry(() => this.#findReceipt(rec), 'receipt lookup');
       const left = deadline - Date.now();
       if (receipt || left <= 0) return receipt;
       await sleep(Math.min(RECEIPT_POLL_MS, left));
@@ -891,24 +903,28 @@ export class Relayer {
     for (;;) {
       const stuck = [...this.records.values()].filter((r) => this.#isStuck(r));
       if (stuck.length === 0) return { blocked: false };
-      const mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
-      const next = Math.max(mined, await rpcRetry(() => this.#txCount('pending'), 'nonce lookup'));
+      const mined = await this.#rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
+      const next = Math.max(mined, await this.#rpcRetry(() => this.#txCount('pending'), 'nonce lookup'));
       // A stuck tx AT the next nonce counts too: the node asked may not know it
       // (load balancer, no tx pool), but the sequencer would refuse the new claim.
-      // Lowest nonce first; if two claims share one, the newer tx is the live one.
+      // Lowest nonce first. If two claims share one (see takeOver), the tx sent last
+      // is the live one; that need not be the newer claim's (see #hold).
       const other = stuck
         .filter((r) => Number(r.openNonce) >= mined && Number(r.openNonce) <= next)
-        .reduce((a, r) => (a && Number(a.openNonce) < Number(r.openNonce) ? a : r), null);
+        .reduce((a, r) => {
+          const later = a ? Number(r.openNonce) - Number(a.openNonce) : -1;
+          return later < 0 || (later === 0 && (r.sentAt ?? 0) >= (a.sentAt ?? 0)) ? r : a;
+        }, null);
       if (!other) return { blocked: false };
 
       const nonce = Number(other.openNonce);
-      const landed = await rpcRetry(() => this.#readAirdrop('isClaimed', [other.nullifier]), 'nullifier check');
+      const landed = await this.#rpcRetry(() => this.#readAirdrop('isClaimed', [other.nullifier]), 'nullifier check');
       // Settled or resubmitted during the reads above? Then look again: working
       // on the old record too would give one claim two live ones.
       if (!this.#isStuck(other)) continue;
       if (landed) {
         // Claimed by its own tx (nonce spent by now) or by someone else's?
-        if ((await rpcRetry(() => this.#txCount('latest'), 'nonce lookup')) > nonce) continue;
+        if ((await this.#rpcRetry(() => this.#txCount('latest'), 'nonce lookup')) > nonce) continue;
         log('info', 'taking over the nonce of a stuck tx whose claim already landed', { id: other.id, nonce });
         return { blocked: false, takeOver: { nonce, fees: other.openFees ?? null } };
       }
@@ -964,7 +980,7 @@ export class Relayer {
     if (rec.openNonce != null) {
       let mined;
       try {
-        mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
+        mined = await this.#rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
       } catch (e) {
         throw new RpcOutage('nonce lookup', e);
       }
@@ -1010,8 +1026,8 @@ export class Relayer {
     // (see #hold) and nothing is sent on unverified grounds.
     let open, claimed;
     try {
-      open = await rpcRetry(() => this.#readAirdrop('isClaimWindowOpen'), 'claim window check');
-      claimed = await rpcRetry(() => this.#readAirdrop('isClaimed', [rec.nullifier]), 'nullifier check');
+      open = await this.#rpcRetry(() => this.#readAirdrop('isClaimWindowOpen'), 'claim window check');
+      claimed = await this.#rpcRetry(() => this.#readAirdrop('isClaimed', [rec.nullifier]), 'nullifier check');
     } catch (e) {
       throw new RpcOutage('claim state check', e);
     }
@@ -1047,7 +1063,7 @@ export class Relayer {
     }
     let gas;
     try {
-      const est = await rpcRetry(
+      const est = await this.#rpcRetry(
         () =>
           this.publicClient.estimateGas({
             account: this.account.address,
@@ -1071,7 +1087,7 @@ export class Relayer {
 
     let balance;
     try {
-      balance = await rpcRetry(
+      balance = await this.#rpcRetry(
         () => this.publicClient.getBalance({ address: this.account.address }),
         'balance lookup',
       );
@@ -1101,7 +1117,7 @@ export class Relayer {
     };
     if (nonce === null) {
       try {
-        nonce = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
+        nonce = await this.#rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
       } catch (e) {
         throw new RpcOutage('nonce lookup', e);
       }
@@ -1148,6 +1164,7 @@ export class Relayer {
         rawTx: rec.rawTx,
         attempts: rec.attempts,
         openFees: rec.openFees,
+        sentAt: rec.sentAt,
       };
       const { nonce: nonceBefore, openNonce: openNonceBefore } = rec;
 
@@ -1163,6 +1180,7 @@ export class Relayer {
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
         gas: fees.gas.toString(),
       };
+      rec.sentAt = this.#sendStamp();
       rec.attempts = attempt + 1;
       rec.heldSince = null;
       const onDisk = this.#save(true); // MUST be on disk before the tx can reach the network

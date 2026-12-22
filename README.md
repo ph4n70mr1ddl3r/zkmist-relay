@@ -78,8 +78,8 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | Endpoint | Description |
 |---|---|
 | `GET /` | Human landing page (HTML) or JSON index |
-| `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
-| `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
+| `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate. While the RPC doesn't answer it is still a `200`, with `rpcHealthy: false` and `airdrop: null` |
+| `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`). If the relay already handles that claim, the answer has `duplicate: true` and the `recipient` it pays; a `note` warns if the proof you just sent names another one, since it is not used |
 | `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; while the relay can't reach Base, a claim stays `queued` with a `note`; a resubmitted failed attempt links to its replacement via `supersededBy`; if a resubmission is refused while an earlier tx may still be mined, a `note` says so and `txHash` is that tx. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
@@ -165,7 +165,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. No new claim is sent
   while the balance is below `MIN_RELAY_BALANCE_ETH`. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge. The balance is `null` until it has been read once.
-- **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
+- **Monitor**: poll `/api/status` (or `GET /health`); alert on `rpcHealthy: false`, not only on the HTTP status. Watch `relay.stats` — `unknown` claims are
   re-checked every 30s and become `mined` or `failed` once their tx can be settled, or `failed` once the claim window has closed (a receipt found later still corrects that); `failed` with "out of gas" means: ask for donations.
 - **Keep it running**: use a process supervisor (e.g. systemd with `Restart=always`). If the RPC doesn't
   answer at startup, the relay keeps trying (pauses of 1 to 30 seconds) and starts listening once it does;

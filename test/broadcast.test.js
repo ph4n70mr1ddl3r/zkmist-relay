@@ -58,6 +58,7 @@ function setup({ submissions = [], ...overrides } = {}) {
     receiptTimeoutMs: overrides.receiptTimeoutMs ?? 0, // default: look once, don't wait
     spentConfirmMs: 30,
     outagePauseMs: 5,
+    rpcRetryDelayMs: 20,
     ...(overrides.stuckRetryMs !== undefined ? { stuckRetryMs: overrides.stuckRetryMs } : {}),
     ...(overrides.outageGiveUpMs !== undefined ? { outageGiveUpMs: overrides.outageGiveUpMs } : {}),
   });
@@ -451,10 +452,8 @@ test('over 1000 records: live and unresolved ones all reach disk, old settled on
   );
   const { relayer, store } = setup({ submissions, publicClient: { readContract: () => new Promise(() => {}) } });
   relayer.enqueue({ ...CLAIM, nullifier: id(5_000) }, '0xdead', SIM);
-  const states = Object.groupBy(store.data.submissions, (r) => r.state);
-  assert.equal(states.unknown.length, 50);
-  assert.equal(states.queued.length, 1001);
-  assert.equal(states.failed, undefined);
+  const count = (state) => store.data.submissions.filter((r) => r.state === state).length;
+  assert.deepEqual([count('unknown'), count('queued'), count('failed')], [50, 1001, 0]);
 });
 
 test('a ledger that cannot be written stops the broadcast', async () => {
@@ -652,6 +651,40 @@ test('a stuck claim that landed another way gives its nonce to the next claim', 
   assert.equal(b.state, 'mined', b.error);
   assert.deepEqual(nonces(m.chain), [5]);
   assert.equal([...m.mined.values()][0].data, '0xbb');
+});
+
+test('two stuck claims at one nonce: the tx sent last counts, not the newer claim', async () => {
+  for (const restart of [false, true]) {
+    const NEXT = { ...CLAIM, nullifier: '0x' + '13'.repeat(32) };
+    const landed = new Set();
+    let down = true;
+    const publicClient = {
+      getTransactionCount: async () => 5, // nothing is ever mined
+      readContract: async ({ functionName, args }) => {
+        if (functionName === 'isClaimWindowOpen') return true;
+        if (down && args[0] === CLAIM.nullifier) throw new TimeoutError({ body: {}, url: 'http://rpc' });
+        return landed.has(args[0]);
+      },
+    };
+    let { relayer, chain, store } = setup({
+      publicClient,
+      send: async () => {
+        if (chain.sent.length < 4) return;
+        landed.add(OTHER.nullifier); // the newer claim lands another way: its nonce is free to take over
+        down = false;
+      },
+    });
+    const older = relayer.enqueue(CLAIM, '0xaa', SIM); // the outage puts it behind the newer one
+    const newer = relayer.enqueue(OTHER, '0xbb', SIM);
+    await settled(newer);
+    await settled(older);
+    assert.deepEqual([older.openNonce, newer.openNonce], ['5', '5']);
+    if (restart) ({ relayer, chain, store } = setup({ publicClient, submissions: structuredClone(store.data.submissions) }));
+    chain.sent.length = 0;
+    const next = await settled(relayer.enqueue(NEXT, '0xcc', SIM));
+    assert.equal(next.state, 'failed');
+    assert.deepEqual([...new Set(chain.sent.map((raw) => parseTransaction(raw).data))], ['0xaa'], 'the live tx is not replaced');
+  }
 });
 
 test('taking over a nonce: if every tx is refused, the claim fails cleanly', async () => {
@@ -920,7 +953,7 @@ const outage = () => {
 
 test('a claim only it cannot be read for does not hold up the others, and is given up in the end', async () => {
   const { relayer, chain } = setup({
-    outageGiveUpMs: 1_000, // its second turn, some 2s after the first, is the last
+    outageGiveUpMs: 20, // its second turn, some 45ms after the first, is the last
     publicClient: {
       estimateGas: async ({ data }) => (data === '0xbad0' ? outage() : 404_000n),
       getTransactionReceipt: async ({ hash }) => receipt(hash),

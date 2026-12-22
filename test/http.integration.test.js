@@ -376,35 +376,34 @@ test('HTTP integration: boot, status, dry-run claim, 409, 429 budget, 413 delive
     assert.ok(!log2.includes('node:events'), 'must not dump a raw unhandled-error stack trace');
   });
 
-  await t.test('RPC outage: /api/status failures are negative-cached — repeats 503 instantly with zero extra eth_calls', async () => {
+  await t.test('RPC outage: /api/status still answers, and failed reads are cached — repeats issue zero eth_calls', async () => {
     rpcA.state.failFastEthCall = true;
     try {
-      // Earlier subtests populated the ~6s SUCCESS cache; poll until it expires
-      // and the outage is actually observed (first non-200). The polls before
-      // expiry are cache hits (zero eth_calls); the first uncached one goes
-      // upstream, fails, and arms the negative cache.
+      // Earlier subtests populated the ~6s cache; poll until it expires and the
+      // outage is actually observed. Polls before that are cache hits.
       const before = rpcA.state.ethCalls;
-      let r1 = await request(port, 'GET', '/api/status');
+      const status = async () => {
+        const r = await request(port, 'GET', '/api/status');
+        assert.equal(r.status, 200, r.body);
+        return JSON.parse(r.body);
+      };
+      let s = await status();
       const deadline = Date.now() + 15_000;
-      while (r1.status === 200 && Date.now() < deadline) {
+      while (s.airdrop !== null && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 500));
-        r1 = await request(port, 'GET', '/api/status');
+        s = await status();
       }
-      assert.equal(r1.status, 503, 'status during an eth_call outage must 503, got ' + r1.status);
-      // The 503 is sent as soon as ONE of its three parallel reads fails; let the
+      assert.equal(s.airdrop, null);
+      assert.equal(s.rpcHealthy, false);
+      assert.ok(s.relay.stats, 'the relay\'s own state stays visible');
+      // The answer is ready as soon as ONE of its three parallel reads fails; let the
       // other two arrive, or they would be mistaken for reads by the repeat.
-      await until(() => rpcA.state.ethCalls - before >= 3, 5_000, 'the first (uncached) 503 must attempt upstream reads');
-      const afterFirst = rpcA.state.ethCalls - before;
-
-      // Repeat within the TTL window: served from the negative cache —
-      // instant, and it must NOT re-issue a single eth_call to the RPC.
-      const t1 = Date.now();
-      const r2 = await request(port, 'GET', '/api/status');
-      const r2ms = Date.now() - t1;
-      const delta = rpcA.state.ethCalls - (before + afterFirst);
-      assert.equal(r2.status, 503);
-      assert.equal(delta, 0, `repeat 503 must not touch the RPC (issued ${delta} eth_calls)`);
-      assert.ok(r2ms < 1000, `repeat 503 must be immediate, took ${r2ms}ms`);
+      await until(() => rpcA.state.ethCalls - before >= 3, 5_000, 'the first (uncached) status must attempt upstream reads');
+      const calls = rpcA.state.ethCalls;
+      const started = Date.now();
+      assert.equal((await status()).airdrop, null);
+      assert.equal(rpcA.state.ethCalls, calls, 'a repeat must not touch the RPC');
+      assert.ok(Date.now() - started < 1000, `a repeat must be immediate, took ${Date.now() - started}ms`);
     } finally {
       rpcA.state.failFastEthCall = false;
     }
