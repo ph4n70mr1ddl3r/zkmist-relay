@@ -117,7 +117,8 @@ the gas payer, so donations directly fund free claims. Plain ETH transfers only:
 - ⚠️ **ERC-20s cannot pay gas** — tokens sent to the relay wallet are *not* usable and *not* auto-tracked
 - ⚠️ donations are irreversible plain transfers; there is no refund logic and no reward
 
-Donation tracking scans new Base blocks for successful transfers to the relay address and confirms
+Donation tracking scans new Base blocks for successful transfers to the relay address, staying 25 blocks (about
+5 seconds) behind the newest one so that a short reorg can't hide a donation, and confirms
 them after `DONATION_CONFIRMATIONS` blocks (and at least 20 seconds) if the tx is still on the chain. Stretches in which
 the wallet's balance and nonce did not change contain no donation and are skipped. A donation that a reorg removed
 for good is dropped from the ledger.

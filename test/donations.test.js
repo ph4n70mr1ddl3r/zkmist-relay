@@ -32,15 +32,17 @@ function fakeStore() {
 
 const noopLog = () => {};
 
-function makeTracker(chain, store, { confirmations = 8, scanFrom = null } = {}) {
+function makeTracker(chain, store, { confirmations = 8, scanFrom = null, ...options } = {}) {
   return new DonationTracker({
     publicClient: chain,
     relayAddress: RELAY,
     store,
     confirmations,
     scanFrom,
+    scanLagBlocks: 0n, // reads up to the head, unless a test is about the lag
     confirmMs: 0,
     log: noopLog,
+    ...options,
   });
 }
 
@@ -207,7 +209,7 @@ async function pendingDonation(options) {
   const chain = makeChain([{ blockNumber: 100, tx: { hash: '0xr', from: DONOR, to: RELAY, value: 5n } }], 100);
   ctx.tracker = new DonationTracker({
     publicClient: { ...chain, getBlockNumber: async () => BigInt(ctx.head), getTransactionReceipt: (a) => ctx.receipt(a) },
-    relayAddress: RELAY, store, confirmations: 8, scanFrom: null, confirmMs: 0, log: noopLog, ...options,
+    relayAddress: RELAY, store, confirmations: 8, scanFrom: null, scanLagBlocks: 0n, confirmMs: 0, log: noopLog, ...options,
   });
   await ctx.tracker.pollOnce();
   assert.equal(store.data.donations.length, 1);
@@ -258,7 +260,7 @@ test('transfers below the minimum are not listed; one of exactly the minimum is'
   const tx = (hash, value) => ({ blockNumber: 10, tx: { hash, from: DONOR, to: RELAY, value } });
   const tracker = new DonationTracker({
     publicClient: makeChain([tx('0xdust', 99n), tx('0xok', 100n)], 10),
-    relayAddress: RELAY, store: fakeStore(), confirmations: 8, scanFrom: null, minValueWei: 100n, log: noopLog,
+    relayAddress: RELAY, store: fakeStore(), confirmations: 8, scanFrom: null, scanLagBlocks: 0n, minValueWei: 100n, log: noopLog,
   });
   await tracker.pollOnce();
   assert.deepEqual(tracker.list().map((d) => d.txHash), ['0xok']);
@@ -318,4 +320,31 @@ test('without old balances every block is read, and the scan does not pause unti
   tracker.stop();
   assert.equal(store.data.lastScanned, 240);
   assert.equal(store.data.donations.length, 1);
+});
+
+test('a donation in a block that a reorg put in place of the newest one is not missed', async () => {
+  for (const scanFrom of [null, 995n]) { // a backfill reaches up to the newest blocks too
+    const store = fakeStore();
+    const mined = [];
+    const ctx = { head: 1_000 };
+    const chain = { ...makeChain(mined, 0), getBlockNumber: async () => BigInt(ctx.head) };
+    const tracker = makeTracker(chain, store, { scanFrom, scanLagBlocks: undefined }); // the default
+    await tracker.pollOnce();
+    mined.push(at(scanFrom ? 998 : 1_000)); // that block is replaced by one with a donation
+    ctx.head = 1_010;
+    assert.equal(await tracker.pollOnce(), false, 'does not poll without a pause for blocks it leaves alone');
+    assert.equal(store.data.donations.length, 0, 'still too new');
+    ctx.head = 1_030;
+    await tracker.pollOnce();
+    assert.deepEqual(store.data.donations.map((d) => d.txHash), [mined[0].tx.hash]);
+  }
+});
+
+test('a restart before the first block is read does not skip any', async () => {
+  const store = fakeStore();
+  const chain = makeChain([at(1_003)], 1_000);
+  await makeTracker(chain, store, { scanLagBlocks: undefined }).pollOnce();
+  const later = { ...chain, getBlockNumber: async () => 1_030n };
+  await makeTracker(later, store, { scanLagBlocks: undefined }).pollOnce();
+  assert.deepEqual(store.data.donations.map((d) => d.blockNumber), [1_003]);
 });

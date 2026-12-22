@@ -14,6 +14,9 @@
 // in it and the range is skipped. RPCs that don't serve old state are fine too:
 // every block is then read, without pausing until the scan has caught up.
 //
+// Reorgs: each block is read once, so the scan stays a little behind the head. A
+// donation in a block that replaced one already read would never be seen.
+//
 // Notes / limitations (documented in README):
 // - Only plain, successful ETH transfers are counted. ERC-20s sent to the
 //   wallet cannot pay gas and are NOT tracked (operator must sweep them).
@@ -32,6 +35,7 @@ const MAX_BACKFILL_BLOCKS_PER_TICK = 48;
 const FETCH_CONCURRENCY = 4;
 const MAX_CONFIRMS_PER_TICK = 24;
 const SEARCH_CHUNK = 24n; // a change in the wallet is located to within this many blocks
+const SCAN_LAG_BLOCKS = 25n; // about 5s; far deeper than reorgs on Base usually go
 const CONFIRM_MS = 20_000;
 const DROP_MISSING_MS = 10 * 60_000;
 
@@ -51,9 +55,10 @@ export class DonationTracker {
    * @param {bigint} [opts.minValueWei] smallest transfer worth listing
    * @param {number} [opts.dropMissingMs] how long a receipt must stay missing before its donation is dropped
    * @param {number} [opts.confirmMs] how long ago a donation must have been seen to be confirmed
+   * @param {bigint} [opts.scanLagBlocks] how far the scan stays behind the head
    * @param {boolean} opts.dryRun true in DRY_RUN: the wallet is a throwaway, donations are "not accepted"
    */
-  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, minValueWei = 1n, dryRun = false, dropMissingMs = DROP_MISSING_MS, confirmMs = CONFIRM_MS, log: logFn }) {
+  constructor({ publicClient, relayAddress, store, confirmations, scanFrom, minValueWei = 1n, dryRun = false, dropMissingMs = DROP_MISSING_MS, confirmMs = CONFIRM_MS, scanLagBlocks = SCAN_LAG_BLOCKS, log: logFn }) {
     this.publicClient = publicClient;
     this.relayAddress = relayAddress;
     this.dryRun = dryRun;
@@ -65,6 +70,7 @@ export class DonationTracker {
     this.timer = null;
     this.dropMissingMs = dropMissingMs;
     this.confirmMs = confirmMs;
+    this.scanLagBlocks = scanLagBlocks;
     /** @type {Map<string, number>} txHash -> when its receipt was first found missing */
     this.missingSince = new Map();
     // Highest block fully processed for incoming-transfer detection. Restored
@@ -113,27 +119,34 @@ export class DonationTracker {
     this.timer = null;
   }
 
-  /** @returns {Promise<boolean>} true if the live scan is still behind the chain */
+  /** @returns {Promise<boolean>} true if there are more live blocks to read right away */
   async pollOnce() {
     const head = await this.publicClient.getBlockNumber();
+    const settled = head - this.scanLagBlocks; // newer blocks may still be replaced
 
     // A fresh live scan starts AT the boot head block, so a donation mined in
     // the very block seen at startup is not missed.
-    if (this.lastScanned === null) this.lastScanned = head - 1n;
+    // Saved at once: a restart before the first block is read must not skip any.
+    if (this.lastScanned === null) {
+      this.lastScanned = head - 1n;
+      this.store.data.lastScanned = Number(this.lastScanned);
+      this.store.scheduleSave();
+    }
     this.#planBackfill();
 
     // 1) confirm previously-seen donations
     await this.#confirm(head);
 
     // 2) new blocks, then any backfill (both capped per tick to spare the RPC)
-    await this.#scan(this.lastScanned + 1n, head, MAX_LIVE_BLOCKS_PER_TICK, (upTo) => {
+    await this.#scan(this.lastScanned + 1n, settled, MAX_LIVE_BLOCKS_PER_TICK, (upTo) => {
       this.lastScanned = upTo;
       this.store.data.lastScanned = Number(upTo);
     });
-    if (this.lastScanned < head) return true; // live blocks come first
+    if (this.lastScanned < settled) return true; // live blocks come first
     const job = this.store.data.backfill;
     if (this.scanFrom !== null && job && job.next <= job.to) {
-      await this.#scan(BigInt(job.next), BigInt(job.to), MAX_BACKFILL_BLOCKS_PER_TICK, (upTo) => {
+      const to = BigInt(job.to) < settled ? BigInt(job.to) : settled;
+      await this.#scan(BigInt(job.next), to, MAX_BACKFILL_BLOCKS_PER_TICK, (upTo) => {
         job.next = Number(upTo) + 1;
       });
       if (job.next > job.to) this.log('info', 'donation backfill complete', { from: job.from, to: job.to });
