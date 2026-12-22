@@ -1188,6 +1188,45 @@ for (const [claimed, message] of [[false, /window closed/], [true, /another rout
   });
 }
 
+test('a stuck claim that landed another way is settled, though its own nonce stays unspent', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  m.claimed.add(CLAIM.nullifier);
+  await m.relayer.reconcileAll();
+  assert.equal(a.state, 'unknown', 'a single look may be a lagging node');
+  await pause(40);
+  await m.relayer.reconcileAll();
+  assert.equal(a.state, 'failed');
+  assert.match(a.error, /another route/);
+  assert.equal(a.openNonce, '5', 'its tx may still use up the nonce');
+
+  m.base = 20_000_000n; // the stuck tx still can't be mined
+  m.paused = false;
+  const b = m.add(OTHER, '0xbb'); // the next claim takes that nonce over
+  await settled(b);
+  assert.equal(b.state, 'mined', b.error);
+  assert.deepEqual(nonces(m.chain), [5]);
+});
+
+test('a landed claim must stay landed for a while before it is settled', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  m.claimed.add(CLAIM.nullifier);
+  await m.relayer.reconcileAll();
+  m.claimed.delete(CLAIM.nullifier); // a reorg undid it
+  await pause(40);
+  await m.relayer.reconcileAll();
+  m.claimed.add(CLAIM.nullifier);
+  await m.relayer.reconcileAll();
+  assert.equal(a.state, 'unknown', 'the wait starts over');
+  m.paused = false; // it was the relay's own tx: the receipt turns up
+  m.claimed.delete(CLAIM.nullifier);
+  await m.relayer.reconcileAll();
+  assert.equal(a.state, 'mined', a.error);
+});
+
 test('an RPC failure never settles a claim as closed', async () => {
   const m = market();
   m.paused = true;

@@ -216,6 +216,8 @@ export class Relayer {
     this.reconciling = false;
     /** @type {Map<string, number>} id -> when reconcile first saw its nonce spent */
     this.spentSeen = new Map();
+    /** @type {Map<string, number>} id -> when reconcile first saw it claimed while its own tx was not mined */
+    this.claimedSeen = new Map();
     /** @type {Map<string, number>} id -> when the receipt of a mined claim was first found missing */
     this.missingSince = new Map();
     this.closedSince = null; // when reconcile first saw the claim window closed
@@ -512,11 +514,12 @@ export class Relayer {
       if (!this.#isUnresolved(rec)) return; // resubmitted or settled meanwhile
       if (receipt) {
         this.spentSeen.delete(rec.id);
+        this.claimedSeen.delete(rec.id);
         this.#finalize(rec, receipt);
         return;
       }
       if (!spent) {
-        if (rec.state === 'unknown') await this.#settleAfterClose(rec);
+        if (rec.state === 'unknown') await this.#settleHopeless(rec);
         return;
       }
       // The nonce went to another tx, so none of ours can land. Believe it only
@@ -540,26 +543,32 @@ export class Relayer {
   }
 
   /**
-   * The claim window closes for good, so a claim that did not make it can't any
-   * more: tell the claimant. Its nonce stays open, so reconcile keeps looking for
-   * a late receipt. Throws on RPC failure.
+   * Settle a claim that can no longer succeed although the nonce of its tx is
+   * unspent: it landed via another route, or the claim window closed for good.
+   * Its nonce stays open, so reconcile keeps looking for a late receipt. Throws
+   * on RPC failure.
    */
-  async #settleAfterClose(rec) {
-    if ((await this.#readAirdrop('isClaimWindowOpen')) !== false) {
-      this.closedSince = null;
-      return;
-    }
-    // Long enough for a lagging node to show the last claims that made it.
-    this.closedSince ??= Date.now();
-    if (Date.now() - this.closedSince < this.spentConfirmMs) return;
-    const claimed = await this.#readAirdrop('isClaimed', [rec.nullifier]);
+  async #settleHopeless(rec) {
+    const [claimed, open] = await Promise.all([
+      this.#readAirdrop('isClaimed', [rec.nullifier]),
+      this.#readAirdrop('isClaimWindowOpen'),
+    ]);
     if (rec.state !== 'unknown' || !this.#isUnresolved(rec)) return; // changed meanwhile
+    if (open === false) this.closedSince ??= Date.now();
+    else this.closedSince = null;
+    if (!claimed) this.claimedSeen.delete(rec.id);
+    else if (!this.claimedSeen.has(rec.id)) this.claimedSeen.set(rec.id, Date.now());
+    // Believe it only if it still holds a while later: it may be the relay's own tx
+    // that landed, and a lagging node that has neither its receipt nor the last claims.
+    const since = claimed ? this.claimedSeen.get(rec.id) : this.closedSince;
+    if (since === null || Date.now() - since < this.spentConfirmMs) return;
+    this.claimedSeen.delete(rec.id);
     rec.state = 'failed';
     rec.error = claimed
       ? 'nullifier has already been claimed on-chain via another route'
       : 'claim window closed (deadline passed or cap reached) before the tx was mined — the claim can no longer succeed';
     this.#save();
-    log('info', 'unresolved claim settled: the claim window has closed', { id: rec.id, claimed });
+    log('info', 'unresolved claim settled: it can no longer succeed', { id: rec.id, claimed });
   }
 
   /**

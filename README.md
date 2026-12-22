@@ -166,7 +166,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
   while the balance is below `MIN_RELAY_BALANCE_ETH`. `GET /api/status → relay.balanceEth` /
   `needsDonations` is your gauge. The balance is `null` until it has been read once.
 - **Monitor**: poll `/api/status` (or `GET /health`); alert on `rpcHealthy: false`, not only on the HTTP status. Watch `relay.stats` — `unknown` claims are
-  re-checked every 30s and become `mined` or `failed` once their tx can be settled, or `failed` once the claim window has closed (a receipt found later still corrects that); `failed` with "out of gas" means: ask for donations.
+  re-checked every 30s and become `mined` or `failed` once their tx can be settled, or `failed` once the claim has landed via another route or the claim window has closed (a receipt found later still corrects that); `failed` with "out of gas" means: ask for donations.
 - **Keep it running**: use a process supervisor (e.g. systemd with `Restart=always`). If the RPC doesn't
   answer at startup, the relay keeps trying (pauses of 1 to 30 seconds) and starts listening once it does;
   a wrong chain, contract or setting makes it exit at once.
