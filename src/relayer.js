@@ -5,7 +5,8 @@
 //   relay can never redirect funds — it can only choose WHEN (and whether)
 //   to broadcast.
 // - Every submission is gas-simulated before signing; invalid proofs are
-//   rejected for free. If the chain can't be read, nothing is broadcast.
+//   rejected for free. If the chain can't be read, nothing is broadcast: the
+//   claim stays queued and is tried again (see #hold).
 // - Strictly sequential txs with explicit nonces => no nonce collisions.
 // - The signed tx and its hash are on disk BEFORE it is sent, so a timeout or
 //   crash mid-send never loses track of a tx that may have landed. If that
@@ -42,6 +43,10 @@ const CLAIM_CONFIRMATIONS = 10n;
 const CLAIM_CONFIRM_MS = 20_000;
 // How long that receipt must stay missing before a reorg is blamed, not a lagging node.
 const REORG_CONFIRM_MS = 60_000;
+// RPC outage: pause before the next queued claim is tried, and how long one claim
+// may keep failing that way before it is given up.
+const OUTAGE_PAUSE_MS = 5_000;
+const OUTAGE_GIVE_UP_MS = 6 * 60 * 60_000;
 const GAS_MIN = 400_000n;
 const GAS_MAX = 1_500_000n;
 const RESERVE_WEI = parseEther('0.00005');
@@ -119,6 +124,14 @@ function parseFees(f) {
   return f ? { maxFeePerGas: BigInt(f.maxFeePerGas), maxPriorityFeePerGas: BigInt(f.maxPriorityFeePerGas) } : null;
 }
 
+/** The RPC could not answer a read that must succeed before a claim is sent. */
+class RpcOutage extends Error {
+  constructor(label, cause) {
+    super(oneLine(cause?.message), { cause });
+    this.label = label;
+  }
+}
+
 const TERMINAL_STATES = new Set(['mined', 'failed', 'unknown']);
 
 const RPC_RETRY_ATTEMPTS = 3;
@@ -162,6 +175,8 @@ export class Relayer {
    * @param {number} [opts.spentConfirmMs] how long a spent nonce must stay unexplained
    * @param {number} [opts.confirmMs] how long ago a claim must have been mined to be final
    * @param {number} [opts.reorgConfirmMs] how long a mined claim's receipt must stay missing
+   * @param {number} [opts.outagePauseMs] pause of the queue after an RPC outage hit a claim
+   * @param {number} [opts.outageGiveUpMs] how long an outage may hold a claim before it fails
    */
   constructor({
     publicClient,
@@ -173,6 +188,8 @@ export class Relayer {
     spentConfirmMs = SPENT_CONFIRM_MS,
     confirmMs = CLAIM_CONFIRM_MS,
     reorgConfirmMs = REORG_CONFIRM_MS,
+    outagePauseMs = OUTAGE_PAUSE_MS,
+    outageGiveUpMs = OUTAGE_GIVE_UP_MS,
   }) {
     this.publicClient = publicClient;
     this.walletClient = walletClient;
@@ -183,6 +200,8 @@ export class Relayer {
     this.spentConfirmMs = spentConfirmMs;
     this.confirmMs = confirmMs;
     this.reorgConfirmMs = reorgConfirmMs;
+    this.outagePauseMs = outagePauseMs;
+    this.outageGiveUpMs = outageGiveUpMs;
 
     /** @type {Map<string, object>} id -> record (JSON-safe values) */
     this.records = new Map();
@@ -629,9 +648,13 @@ export class Relayer {
    * records would be broadcast and the loser would revert on-chain,
    * burning relay gas. enqueue() is synchronous, so this check is atomic.
    *
-   * A failed/unknown record is replaced. Its openNonce and tx hashes carry
-   * over, so the new attempt replaces any tx that could still land instead of
-   * joining it, and recognizes that tx if it lands after all.
+   * Throws (err.code === 'QUEUE_FULL') if there is no room left; like the race
+   * guard, only a check made here can't be overtaken by concurrent requests.
+   *
+   * A failed/unknown record is replaced and points at its replacement, so that
+   * whoever polls the original statusUrl learns where the claim moved. Its
+   * openNonce and tx hashes carry over, so the new attempt replaces any tx that
+   * could still land instead of joining it, and recognizes it if it lands after all.
    */
   enqueue(claim, calldata, sim) {
     const prev = this.findByNullifier(claim.nullifier);
@@ -641,6 +664,9 @@ export class Relayer {
       err.existingId = prev.id;
       err.existingState = prev.state;
       throw err;
+    }
+    if (this.queue.length >= this.config.maxQueue) {
+      throw Object.assign(new Error('queue is full'), { code: 'QUEUE_FULL' });
     }
     const rec = {
       id: randomUUID(),
@@ -672,7 +698,9 @@ export class Relayer {
       error: null,
       minedAt: null,
       needsDonations: false,
+      heldSince: null, // when an RPC outage first kept this claim from being sent
     };
+    if (prev) prev.supersededBy = rec.id;
     this.records.set(rec.id, rec);
     this.byNullifier.set(rec.nullifier, rec.id);
     this.queue.push(rec.id);
@@ -696,20 +724,6 @@ export class Relayer {
     return id ? this.records.get(id) : null;
   }
 
-  /**
-   * Point a dead (failed/unknown) record at its replacement so claimants
-   * polling the ORIGINAL statusUrl learn the claim moved to a new submission
-   * instead of staring at a stale failure forever.
-   */
-  markSuperseded(oldId, newId) {
-    if (oldId === newId) return;
-    const old = this.records.get(oldId);
-    if (old) {
-      old.supersededBy = newId;
-      this.#save();
-    }
-  }
-
   #kick() {
     if (this.busy) return;
     const id = this.queue.shift();
@@ -718,6 +732,7 @@ export class Relayer {
     this.#process(id)
       .catch((e) => {
         const rec = this.records.get(id);
+        if (e instanceof RpcOutage) return this.#hold(rec, e);
         if (rec && !TERMINAL_STATES.has(rec.state)) {
           rec.state = 'failed';
           rec.rawTx = null;
@@ -730,6 +745,31 @@ export class Relayer {
         this.busy = false;
         this.#kick();
       });
+  }
+
+  /**
+   * An RPC outage kept a claim from being sent. That is not the claim's fault, so
+   * it stays queued, and the queue pauses before going on. It goes to the back: if
+   * only this one claim keeps failing, the others still get their turn.
+   */
+  async #hold(rec, e) {
+    const first = !rec.heldSince;
+    rec.heldSince ??= new Date().toISOString();
+    if (Date.now() - Date.parse(rec.heldSince) >= this.outageGiveUpMs) {
+      rec.state = 'failed';
+      rec.error = `relay RPC unavailable for too long (${e.label}) — the claim was NOT submitted and no gas was spent; please resubmit later`;
+    } else {
+      rec.note = "the relay can't reach the Base network right now — the claim stays queued and is sent once it can";
+      this.queue.push(rec.id);
+    }
+    this.#save();
+    log(first || rec.state === 'failed' ? 'warn' : 'debug', 'claim not sent: RPC outage (nothing broadcast)', {
+      id: rec.id,
+      state: rec.state,
+      phase: e.label,
+      error: e.message,
+    });
+    await sleep(this.outagePauseMs);
   }
 
   /**
@@ -784,11 +824,20 @@ export class Relayer {
       log('info', 're-pricing a stuck tx that blocks the queue', { id: other.id, nonce });
       const { state, error, needsDonations } = other;
       other.state = 'queued';
+      let outage = null;
       try {
         await this.#process(other.id);
       } catch (e) {
-        log('error', 're-pricing a stuck tx crashed', { id: other.id, error: oneLine(e.message) });
+        if (e instanceof RpcOutage) outage = e;
+        else log('error', 're-pricing a stuck tx crashed', { id: other.id, error: oneLine(e.message) });
         other.state = 'failed';
+      }
+      if (outage && other.openNonce == null) {
+        // Its nonce went to another tx, then the RPC failed: nothing of it can land any more.
+        if (state === 'queued') other.state = state;
+        else other.error = 'the tx was dropped without being mined — please resubmit';
+        this.#save();
+        throw outage;
       }
       if (other.openNonce == null) continue; // settled — is anything else in the way?
       if (other.state === 'failed') {
@@ -797,6 +846,7 @@ export class Relayer {
         Object.assign(other, { state, error, needsDonations, rawTx: null });
         this.#save();
       }
+      if (outage) throw outage;
       return { blocked: true };
     }
   }
@@ -804,6 +854,7 @@ export class Relayer {
   async #process(id) {
     const rec = this.records.get(id);
     if (!rec || rec.state !== 'queued') return;
+    rec.note = null; // left by #hold
 
     // If an earlier attempt's tx may still land, find out whether its nonce is
     // spent. Unspent: reuse it, so the two txs exclude each other. Spent: that
@@ -822,7 +873,7 @@ export class Relayer {
       try {
         mined = await rpcRetry(() => this.#txCount('latest'), 'nonce lookup');
       } catch (e) {
-        return this.#failTransient(rec, e, 'nonce lookup');
+        throw new RpcOutage('nonce lookup', e);
       }
       if (mined <= Number(rec.openNonce)) {
         nonce = Number(rec.openNonce);
@@ -831,7 +882,7 @@ export class Relayer {
         try {
           receipt = await this.#receiptOfSpentNonce(rec);
         } catch (e) {
-          return this.#failTransient(rec, e, 'receipt lookup');
+          throw new RpcOutage('receipt lookup', e);
         }
         if (receipt?.status === 'success') return this.#finalize(rec, receipt);
         if (receipt) this.#accountGas(rec, receipt); // the earlier tx reverted
@@ -846,7 +897,7 @@ export class Relayer {
       try {
         way = await this.#unblock();
       } catch (e) {
-        return this.#failTransient(rec, e, 'stuck tx check');
+        throw new RpcOutage('stuck tx check', e);
       }
       if (way.blocked) {
         rec.state = 'failed';
@@ -864,14 +915,14 @@ export class Relayer {
     const reusingNonce = nonce !== null;
 
     // Re-check chain state after any queue wait. Every check from here to the
-    // broadcast must succeed: an RPC outage fails the claim via #failTransient
-    // and nothing is sent on unverified grounds.
+    // broadcast must succeed: on an RPC outage the claim goes back to the queue
+    // (see #hold) and nothing is sent on unverified grounds.
     let open, claimed;
     try {
       open = await rpcRetry(() => this.#readAirdrop('isClaimWindowOpen'), 'claim window check');
       claimed = await rpcRetry(() => this.#readAirdrop('isClaimed', [rec.nullifier]), 'nullifier check');
     } catch (e) {
-      return this.#failTransient(rec, e, 'claim state check');
+      throw new RpcOutage('claim state check', e);
     }
     if (claimed) {
       const receipt = await this.#findReceipt(rec).catch(() => null);
@@ -892,7 +943,7 @@ export class Relayer {
     try {
       fees0 = await this.#currentFees();
     } catch (e) {
-      return this.#failTransient(rec, e, 'fee estimation');
+      throw new RpcOutage('fee estimation', e);
     }
     if (this.feesTooHigh(fees0)) {
       rec.state = 'failed';
@@ -920,7 +971,7 @@ export class Relayer {
       gas = (est * 13n) / 10n;
     } catch (e) {
       const reason = revertReason(e);
-      if (!reason) return this.#failTransient(rec, e, 'claim simulation');
+      if (!reason) throw new RpcOutage('claim simulation', e);
       rec.state = 'failed';
       rec.error = reason;
       this.#save();
@@ -937,7 +988,7 @@ export class Relayer {
         'balance lookup',
       );
     } catch (e) {
-      return this.#failTransient(rec, e, 'balance lookup');
+      throw new RpcOutage('balance lookup', e);
     }
     this.cachedBalanceWei = balance;
     this.balanceKnown = true;
@@ -965,7 +1016,7 @@ export class Relayer {
       try {
         nonce = await rpcRetry(() => this.#txCount('pending'), 'nonce lookup');
       } catch (e) {
-        return this.#failTransient(rec, e, 'nonce lookup');
+        throw new RpcOutage('nonce lookup', e);
       }
     }
     for (let attempt = 0; attempt <= MAX_FEE_ESCALATIONS; attempt++) {
@@ -1010,6 +1061,7 @@ export class Relayer {
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas.toString(),
       };
       rec.attempts = attempt + 1;
+      rec.heldSince = null;
       const onDisk = this.#save(true); // MUST be on disk before the tx can reach the network
 
       let outcome = 'sent';
@@ -1094,26 +1146,6 @@ export class Relayer {
       return;
     }
     this.#markUnknown(rec, 'tx not confirmed after fee escalations');
-  }
-
-  /**
-   * All RPC retries exhausted for a read-only pre-broadcast step: fail the
-   * claim WITHOUT broadcasting. No gas is spent, the claim stays
-   * resubmittable, and the claimant gets an actionable message instead of an
-   * opaque internal error.
-   */
-  #failTransient(rec, e, label) {
-    rec.state = 'failed';
-    rec.error =
-      'relay RPC temporarily unavailable (' +
-      label +
-      ') — the claim was NOT submitted and no gas was spent; please resubmit shortly';
-    this.#save();
-    log('warn', 'claim failed on persistent RPC errors (nothing broadcast)', {
-      id: rec.id,
-      phase: label,
-      error: oneLine(e.message),
-    });
   }
 
   /**

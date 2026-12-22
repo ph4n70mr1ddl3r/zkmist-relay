@@ -226,22 +226,6 @@ test('transient RPC blips are retried — one flaky fee/balance/nonce read does 
   assert.equal(clients.counts.nonce, 2);
 });
 
-test('persistent RPC failure before broadcast fails the claim with a resubmit-friendly error, nothing sent', { timeout: 20_000 }, async () => {
-  const store = fakeStore();
-  // Every fee-fallback getBlock call fails → retries exhaust → #failTransient.
-  const clients = makeFlakyClients({ failBlockTimes: Number.POSITIVE_INFINITY });
-  const relayer = makeRelayer(clients, store);
-
-  const rec = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => rec.state === 'failed', 15_000);
-
-  assert.equal(rec.state, 'failed');
-  assert.ok(rec.error.includes('NOT submitted'), 'claimant must be told nothing was broadcast: ' + rec.error);
-  assert.ok(rec.error.includes('resubmit'), 'claimant must be told how to proceed: ' + rec.error);
-  assert.ok(!rec.error.includes('internal relay error'), 'must not surface as an opaque internal error');
-  assert.equal(clients.counts.send, 0, 'no tx may be broadcast when the RPC is down');
-});
-
 test('broadcast state (txHash) is flushed to disk synchronously, before the receipt wait', async () => {
   const store = fakeStore();
   const clients = makeClients({ receiptMode: 'hang' }); // never finalizes
@@ -361,22 +345,15 @@ test('race guard: a live (queued/pending) record blocks a second enqueue of the 
   assert.notEqual(r1.id, r2.id, 'resubmission after a terminal state creates a fresh record');
 });
 
-test('markSuperseded points the old record at its replacement and persists the link', async () => {
+test('a resubmission links the old record to its replacement, on disk too', async () => {
   const store = fakeStore();
   const relayer = makeRelayer(makeClients({ receiptMode: 'receipt', receiptStatus: 'reverted' }), store);
 
-  const r1 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => r1.state === 'failed');
-  const r2 = relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n });
-  await until(() => r2.state === 'failed');
-
-  relayer.markSuperseded(r1.id, r2.id);
-  assert.equal(relayer.getRecord(r1.id).supersededBy, r2.id);
-  assert.equal(
-    store.data.submissions.find((r) => r.id === r1.id).supersededBy,
-    r2.id,
-    'link must be persisted so it survives a restart'
-  );
-  relayer.markSuperseded(r2.id, r2.id); // no-op self-link
-  assert.equal(relayer.getRecord(r2.id).supersededBy, undefined);
+  const recs = [];
+  for (let i = 0; i < 3; i++) {
+    recs.push(relayer.enqueue(CLAIM, '0xdead', { gasEstimate: 404_000n }));
+    await until(() => recs[i].state === 'failed');
+  }
+  const links = store.data.submissions.map((r) => r.supersededBy);
+  assert.deepEqual(links, [recs[1].id, recs[2].id, undefined], 'every attempt leads to the latest one');
 });

@@ -52,7 +52,7 @@ Claimant (local)                    This relay                          Base mai
 | Layer | Mechanism |
 |---|---|
 | Proof tampering | Impossible to redirect funds — public inputs are constrained by the circuit |
-| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`), and nothing is broadcast while the chain can't be read (`503`) |
+| Invalid-proof griefing | Every submission is gas-simulated **before** signing: bad proofs are rejected at zero cost (`422`), and nothing is broadcast while the chain can't be read (`503`). A claim already queued by then waits for the RPC to come back (up to 6 hours) |
 | Wrong-network / wrong-contract | Proof file's `chainId` + `contractAddress` pinned; RPC's `chainId` + `merkleRoot` verified at boot |
 | Already-claimed / deadline / cap | Re-checked on-chain before broadcast (`isClaimed`, `isClaimWindowOpen`) |
 | Nonce chaos | Strictly sequential queue, explicit nonces, boot recovery for interrupted txs |
@@ -79,7 +79,7 @@ contracts are permissionless; relays are a convenience, never a requirement.
 | `GET /` | Human landing page (HTML) or JSON index |
 | `GET /api/status` | Airdrop state (claims remaining, deadline), relay balance, queue depth, gas spent, fee estimate |
 | `POST /api/claim` | Submit a proof file (the exact JSON emitted by `zkmist prove`) |
-| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
+| `GET /api/claim/:id` | Submission status: `queued → pending → mined` (or `failed`/`unknown`) + tx hash; while the relay can't reach Base, a claim stays `queued` with a `note`; a resubmitted failed attempt links to its replacement via `supersededBy`. A `mined` claim has `confirmed: true` once it is at least 10 blocks deep and 20 seconds old; if a reorg removes it before that, it becomes `unknown` and can be resubmitted |
 | `GET /api/donate` | Donation address + how-to + live balance |
 | `GET /api/donors?limit=50&offset=0` | Ledger of direct donations (tx hash, donor, amount, confirmations) |
 | `GET /health` | Liveness |
@@ -153,7 +153,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 | `DONATION_SCAN_FROM` | startup head | Optional block to backfill donation history from; can be set or changed at any time. Fast if your RPC serves old balances (the public default does). Otherwise every block is read, and a day of Base (~430,000 blocks) takes many hours, so start at your wallet's first donation, not earlier |
 | `MIN_DONATION_ETH` | `0.00001` | Smallest transfer listed in `/api/donors`. Keeps dust spam from growing the ledger forever |
 | `DATA_DIR` | `./data` | Ledger persistence (submissions + donations) |
-| `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
+| `DRY_RUN` | `0` | `1` = validate + simulate only, no key needed. No donation address is shown. `true/false`, `yes/no`, `on/off` also work here and for `TRUST_PROXY`; anything else refuses to start |
 | `LOG_LEVEL` | `info` | `debug`…`error` |
 
 ### Operations runbook
@@ -161,7 +161,7 @@ npm start                     # binds 127.0.0.1:8080 by default — put a revers
 - **Fund it**: send Base ETH to the relay address. A claim uses ~404k gas: ≈ 0.000003 ETH
   at 0.007 gwei, ≈ 0.00002 ETH at 0.05 gwei. No new claim is sent
   while the balance is below `MIN_RELAY_BALANCE_ETH`. `GET /api/status → relay.balanceEth` /
-  `needsDonations` is your gauge.
+  `needsDonations` is your gauge. The balance is `null` until it has been read once.
 - **Monitor**: poll `/api/status` (or `GET /health`). Watch `relay.stats` — `unknown` claims are
   re-checked every 30s and become `mined` or `failed` once their tx can be settled; `failed` with "out of gas" means: ask for donations.
 - **One copy per wallet**: never run two relays with the same key or `DATA_DIR`. A second copy on the same

@@ -21,7 +21,7 @@ const rpcError = (message, code = -32000) =>
 
 /** Chain double. `sent` collects every raw tx; override any method per test. */
 function setup({ submissions = [], ...overrides } = {}) {
-  // overrides: publicClient, send, config, receiptTimeoutMs
+  // overrides: publicClient, send, config, receiptTimeoutMs, outageGiveUpMs
   const chain = { latest: 5, claimed: false, sent: [], calls: [] };
   const store = { data: { submissions, totalGasSpentWei: '0' }, scheduleSave() {}, flush() {} };
   const publicClient = {
@@ -57,6 +57,8 @@ function setup({ submissions = [], ...overrides } = {}) {
     store,
     receiptTimeoutMs: overrides.receiptTimeoutMs ?? 0, // default: look once, don't wait
     spentConfirmMs: 30,
+    outagePauseMs: 5,
+    ...(overrides.outageGiveUpMs !== undefined ? { outageGiveUpMs: overrides.outageGiveUpMs } : {}),
   });
   return { relayer, chain, store };
 }
@@ -77,6 +79,15 @@ async function settled(rec, ms = 8_000) {
     await new Promise((r) => setTimeout(r, 5));
   }
   return rec;
+}
+
+/** Wait until an RPC outage has put the claim back in the queue. */
+async function held(rec, ms = 8_000) {
+  const deadline = Date.now() + ms;
+  while (!rec.heldSince) {
+    if (Date.now() > deadline) throw new Error('claim was not held: ' + rec.state);
+    await new Promise((r) => setTimeout(r, 5));
+  }
 }
 
 test('the signed tx and its hash are persisted BEFORE it is sent', async () => {
@@ -174,20 +185,36 @@ test('spent-nonce check happens before the isClaimed check (no gap for the old t
 });
 
 for (const method of ['isClaimWindowOpen', 'isClaimed', 'estimateGas']) {
-  test(`nothing is broadcast when ${method} cannot be verified`, async () => {
-    const down = async () => {
+  test(`nothing is broadcast while ${method} cannot be verified; the claim waits and is sent afterwards`, async () => {
+    let up = false;
+    const answer = async (value) => {
+      if (up) return value;
       throw new HttpRequestError({ body: {}, url: 'http://rpc', status: 500 });
     };
     const { relayer, chain } = setup({
-      publicClient:
-        method === 'estimateGas'
-          ? { estimateGas: down }
-          : { readContract: async ({ functionName }) => (functionName === method ? down() : functionName === 'isClaimWindowOpen') },
+      publicClient: {
+        getTransactionReceipt: async ({ hash }) => receipt(hash),
+        ...(method === 'estimateGas'
+          ? { estimateGas: () => answer(404_000n) }
+          : {
+              readContract: async ({ functionName }) => {
+                const value = functionName === 'isClaimWindowOpen';
+                return functionName === method ? answer(value) : value;
+              },
+            }),
+      },
     });
-    const rec = await settled(relayer.enqueue(CLAIM, '0xdead', SIM));
-    assert.equal(rec.state, 'failed');
-    assert.ok(rec.error.includes('NOT submitted'), rec.error);
+    const rec = relayer.enqueue(CLAIM, '0xdead', SIM);
+    await held(rec);
+    assert.equal(rec.state, 'queued');
+    assert.match(rec.note, /stays queued/);
     assert.equal(chain.sent.length, 0);
+    up = true;
+    await settled(rec);
+    assert.equal(rec.state, 'mined', rec.error);
+    assert.equal(rec.note, null);
+    assert.equal(rec.heldSince, null);
+    assert.equal(chain.sent.length, 1);
   });
 }
 
@@ -588,7 +615,7 @@ test('a stuck claim resubmitted behind other claims is still re-priced before th
   const b = m.add(OTHER, '0xbb');
   const c = m.add({ ...CLAIM, nullifier: '0x' + '13'.repeat(32) }, '0xcc');
   const again = m.add(CLAIM);
-  m.relayer.markSuperseded(a.id, again.id);
+  assert.equal(a.supersededBy, again.id);
   for (const r of [b, c, again]) await settled(r);
   assert.deepEqual(nonces(m.chain), [5], 'nothing is sent behind the stuck tx');
   for (const r of [b, c]) assert.match(r.error, /NOT submitted/);
@@ -604,7 +631,7 @@ test('a stuck claim resubmitted while the next one looks up nonces: the new reco
   m.paused = false;
   const b = m.add(OTHER, '0xbb');
   const again = m.add(CLAIM);
-  m.relayer.markSuperseded(a.id, again.id);
+  assert.equal(a.supersededBy, again.id);
   await settled(b);
   await settled(again);
   assert.equal(again.state, 'mined', again.error);
@@ -882,4 +909,93 @@ test('new claims stop at the minimum balance; a claim with a tx already out may 
   const rec = await settled(fresh.relayer.enqueue(OTHER, '0xdead', SIM));
   assert.equal(rec.needsDonations, true);
   assert.equal(fresh.chain.sent.length, 0);
+});
+
+// ── RPC outages: accepted claims wait ──
+
+const outage = () => {
+  throw new HttpRequestError({ body: {}, url: 'http://rpc', status: 500 });
+};
+
+test('a claim only it cannot be read for does not hold up the others, and is given up in the end', async () => {
+  const { relayer, chain } = setup({
+    outageGiveUpMs: 1_000, // its second turn, some 2s after the first, is the last
+    publicClient: {
+      estimateGas: async ({ data }) => (data === '0xbad0' ? outage() : 404_000n),
+      getTransactionReceipt: async ({ hash }) => receipt(hash),
+    },
+  });
+  const bad = relayer.enqueue(CLAIM, '0xbad0', SIM);
+  const good = relayer.enqueue(OTHER, '0xdead', SIM);
+  await settled(good);
+  assert.equal(good.state, 'mined', good.error);
+  assert.equal(bad.state, 'queued');
+  await settled(bad);
+  assert.equal(bad.state, 'failed');
+  assert.match(bad.error, /NOT submitted/);
+  assert.equal(chain.sent.length, 1);
+});
+
+test('an outage while a stuck tx is re-priced: the new claim waits, the stuck one stays unknown', async () => {
+  const m = market();
+  m.paused = true;
+  const a = await settled(m.add(CLAIM));
+  const { estimateGas } = m.relayer.publicClient;
+  m.relayer.publicClient.estimateGas = async () => outage();
+  const b = m.add(OTHER, '0xbb');
+  await held(b);
+  assert.equal(b.state, 'queued');
+  assert.equal(a.state, 'unknown');
+  assert.equal(a.openNonce, '5');
+  m.relayer.publicClient.estimateGas = estimateGas;
+  m.paused = false;
+  await settled(b);
+  await m.relayer.reconcileAll(); // the stuck tx was mined by itself meanwhile
+  assert.deepEqual([a.state, b.state], ['mined', 'mined'], b.error);
+  assert.deepEqual(nonces(m.chain), [5, 6]);
+});
+
+test('a stuck tx found dropped just as the RPC fails is settled, not left unknown for good', async () => {
+  const { relayer, chain } = setup();
+  const a = await settled(relayer.enqueue(CLAIM, '0xaa', SIM));
+  assert.equal(a.state, 'unknown');
+  const { getTransactionCount } = relayer.publicClient;
+  relayer.publicClient.getTransactionCount = async () => 5; // still unspent when the next claim looks
+  let reads = 0;
+  relayer.publicClient.readContract = async ({ functionName, args }) => {
+    if (functionName !== 'isClaimed' || args[0] !== CLAIM.nullifier) return outage();
+    if (++reads === 1) relayer.publicClient.getTransactionCount = async () => 6; // now it went elsewhere
+    return false;
+  };
+  const b = relayer.enqueue(OTHER, '0xbb', SIM);
+  await held(b);
+  assert.equal(a.state, 'failed');
+  assert.match(a.error, /resubmit/);
+  assert.equal(b.state, 'queued');
+  relayer.publicClient.getTransactionCount = getTransactionCount;
+  relayer.publicClient.readContract = async ({ functionName }) => functionName === 'isClaimWindowOpen';
+  chain.latest = 6;
+  relayer.publicClient.getTransactionReceipt = async ({ hash }) => receipt(hash);
+  await settled(b);
+  assert.equal(b.state, 'mined', b.error);
+});
+
+test('a claim held by an outage survives a restart', async () => {
+  const first = setup({ publicClient: { getBalance: async () => outage() } });
+  await held(first.relayer.enqueue(CLAIM, '0xdead', SIM));
+  const submissions = structuredClone(first.store.data.submissions);
+  first.relayer.publicClient.getBalance = async () => 10n ** 18n;
+  const second = setup({ submissions, publicClient: { getTransactionReceipt: async ({ hash }) => receipt(hash) } });
+  second.relayer.start();
+  const rec = await settled(second.relayer.findByNullifier(CLAIM.nullifier));
+  assert.equal(rec.state, 'mined', rec.error);
+});
+
+test('the queue limit holds at the moment a claim is added', () => {
+  const { relayer } = setup({ config: { maxQueue: 2 } });
+  const add = (n) => relayer.enqueue({ ...CLAIM, nullifier: '0x' + String(n).repeat(64) }, '0xdead', SIM);
+  [1, 2, 3].forEach(add); // one is being processed, two wait
+  assert.throws(() => add(4), { code: 'QUEUE_FULL' });
+  assert.equal(relayer.findByNullifier('0x' + '4'.repeat(64)), null, 'nothing is left behind');
+  assert.throws(() => add(1), { code: 'DUPLICATE_IN_FLIGHT' }, 'a repeat is still recognized');
 });

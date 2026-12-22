@@ -244,6 +244,14 @@ function noteWindow(open) {
 }
 const claimsEnded = () => windowClosed || BigInt(Math.floor(Date.now() / 1000)) >= CLAIM_DEADLINE_TS;
 const needsDonations = () => !claimsEnded() && relayer.needsDonations();
+/** Where donations are welcome; null once claims ended, and in DRY_RUN, whose wallet may be a throwaway. */
+const donationAddress = () => (config.dryRun || claimsEnded() ? null : config.relayAddress);
+
+/** Relay balance for the API; null while it has never been read — not the same as empty. */
+function balanceFields() {
+  const wei = relayer.balanceKnown ? relayer.getBalanceWei() : null;
+  return { balanceWei: wei?.toString() ?? null, balanceEth: wei === null ? null : Number(formatEther(wei)) };
+}
 
 // Cached airdrop chain-state (TTL ~6s) so polling /api/status stays cheap.
 // FAILURES are negative-cached for the same window, and concurrent misses
@@ -342,7 +350,6 @@ async function handleStatus() {
   const airdrop = await airdropState();
   const fees = await currentFeesPublic();
   const donations = tracker.totals();
-  const balance = relayer.getBalanceWei();
   const rpcHealthy = await checkRpcHealth();
   const estGas = 404_000n; // documented full-claim tx gas
   return {
@@ -353,13 +360,12 @@ async function handleStatus() {
     rpcHealthy,
     airdrop,
     relay: {
-      address: config.relayAddress,
-      balanceWei: balance.toString(),
-      balanceEth: Number(formatEther(balance)),
+      address: config.dryRun ? null : config.relayAddress,
+      ...balanceFields(),
       minBalanceWei: config.minRelayBalanceWei.toString(),
       minBalanceEth: Number(formatEther(config.minRelayBalanceWei)),
       needsDonations: needsDonations(),
-      donateAt: claimsEnded() ? null : config.relayAddress,
+      donateAt: donationAddress(),
       stats: relayer.stats(),
     },
     donations: {
@@ -391,16 +397,16 @@ async function handleClaimPost(req, res) {
   }
 }
 
+function queueFull() {
+  const err = httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, { retryAfterSeconds: 60 });
+  err.relayFault = true;
+  return err;
+}
+
 async function acceptClaim(req, res) {
   // Cheap load-shedding BEFORE parsing the body or touching the RPC — a full
   // queue or an unfunded relay can't serve anyone, so say so immediately.
-  if (relayer.queue.length >= config.maxQueue) {
-    const err = httpError(429, `relay queue is full (${config.maxQueue}) — try again shortly`, {
-      retryAfterSeconds: 60,
-    });
-    err.relayFault = true;
-    throw err;
-  }
+  if (relayer.queue.length >= config.maxQueue) throw queueFull();
   // Donation circuit-breaker: don't queue work we can't pay for.
   if (!config.dryRun && needsDonations()) {
     throw httpError(
@@ -555,11 +561,9 @@ async function acceptClaim(req, res) {
       });
       return;
     }
+    if (e?.code === 'QUEUE_FULL') throw queueFull(); // filled up while this claim was being checked
     throw e;
   }
-  // Resubmission of a failed/unknown proof: link the old record to its
-  // replacement so the original statusUrl shows where the claim moved.
-  if (existing) relayer.markSuperseded(existing.id, rec.id);
 
   send(res, 202, {
     id: rec.id,
@@ -585,7 +589,10 @@ function donateCardHtml() {
 fund any claim — and it cannot be refunded.</p>
 <p>Donation ledger: <a href="/api/donors">/api/donors</a></p></div>`;
   }
-  const addr = config.relayAddress ?? 'DRY-RUN (no wallet configured)';
+  if (config.dryRun) {
+    return `<div class="card"><h2>🧪 DRY_RUN — test instance</h2>
+<p><strong>Donations are not accepted here.</strong> Claims are validated + simulated only; nothing is broadcast.</p></div>`;
+  }
   const bal = relayer.balanceKnown ? formatEther(relayer.getBalanceWei()) : '?';
   const needs = !relayer.balanceKnown
     ? '❔ balance temporarily unavailable'
@@ -594,11 +601,9 @@ fund any claim — and it cannot be refunded.</p>
       : '✅ funded';
   return `<div class="card"><h2>💜 Donate gas (permissionless)</h2>
 <p>Send native ETH on Base directly to the relay wallet — it pays for every claim:</p>
-<p class="addr">${addr}</p>
-${config.dryRun
-  ? `<p class="muted"><strong>DRY_RUN</strong> — this instance has no wallet attached: claims are validated + simulated only, nothing is broadcast, and donations are not accepted here.</p>`
-  : `<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
-<a href="${BASESCAN_ADDR_URL}${config.relayAddress}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>`}
+<p class="addr">${config.relayAddress}</p>
+<p>Relay balance: <strong>${bal} ETH</strong> — ${needs} ·
+<a href="${BASESCAN_ADDR_URL}${config.relayAddress}">basescan ↗</a> · JSON: <a href="/api/donate">/api/donate</a> · <a href="/api/donors">/api/donors</a></p>
 <p class="muted">Native ETH only — ERC-20s sent here cannot pay gas. Donations are irreversible; send only what you can spare.</p></div>`;
 }
 
@@ -728,18 +733,17 @@ const server = http.createServer(async (req, res) => {
 
       if (path === '/api/donate') {
         const donations = tracker.totals();
-        const balance = relayer.getBalanceWei();
         const ended = claimsEnded();
-        const donationAddress = ended ? null : config.relayAddress;
+        const address = donationAddress();
         send(res, 200, {
           chain: { id: CHAIN_ID, name: CHAIN_NAME },
           claimsEnded: ended,
-          donationAddress,
-          donationUrl: donationAddress ? BASESCAN_ADDR_URL + donationAddress : null,
-          balanceWei: balance.toString(),
-          balanceEth: Number(formatEther(balance)),
+          dryRun: config.dryRun,
+          donationAddress: address,
+          donationUrl: address ? BASESCAN_ADDR_URL + address : null,
+          ...balanceFields(),
           needsDonations: needsDonations(),
-          howTo: ended ? ['The airdrop has ended — please do not send donations; they can no longer fund any claim.'] : [
+          howTo: ended ? ['The airdrop has ended — please do not send donations; they can no longer fund any claim.'] : config.dryRun ? ['This is a DRY_RUN test instance — donations are not accepted here.'] : [
             'Send native ETH on Base to donationAddress — no permission needed.',
             'The relay wallet pays claim gas directly from its balance; your donation funds free claims.',
             `Direct transfers of at least ${formatEther(config.minDonationWei)} ETH are listed in GET /api/donors with their tx hash. ETH sent by a smart-contract wallet or another contract counts toward the balance, but is not listed there.`,

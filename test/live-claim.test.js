@@ -343,3 +343,46 @@ test('a burst of status requests shares one upstream read; slash-filled paths ar
   assert.ok(codes.every((c) => c === 404));
   assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started}ms`); // was over 4s
 });
+
+test('DRY_RUN never asks for donations, even with a key set', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node, { DRY_RUN: '1' });
+  const address = '0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1'; // of the test key
+  const html = await (await fetch(relay.url('/'), { headers: { accept: 'text/html' } })).text();
+  assert.match(html, /Donations are not accepted here/);
+  const donate = await (await fetch(relay.url('/api/donate'))).text();
+  const status = await (await fetch(relay.url('/api/status'))).text();
+  for (const text of [html, donate, status]) {
+    assert.ok(!text.toLowerCase().includes(address.toLowerCase()), text);
+    assert.doesNotMatch(text, /Send native ETH/);
+  }
+  assert.equal(JSON.parse(donate).donationAddress, null);
+});
+
+test('a balance that was never read is null, not 0', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  node.down.add('eth_getBalance');
+  const relay = await boot(t, node);
+  const donate = await (await fetch(relay.url('/api/donate'))).json();
+  const status = await (await fetch(relay.url('/api/status'))).json();
+  assert.deepEqual([donate.balanceWei, donate.balanceEth], [null, null]);
+  assert.deepEqual([status.relay.balanceWei, status.relay.balanceEth], [null, null]);
+  assert.ok(donate.donationAddress);
+});
+
+test('claims arriving together cannot overfill the queue', { timeout: 30_000 }, async (t) => {
+  const node = await startNode();
+  const relay = await boot(t, node, { MAX_QUEUE: '2', RATE_MAX: '50' });
+  let simulated = 0;
+  node.onCall = async (method) => {
+    if (method !== 'eth_estimateGas') return;
+    if (++simulated > 10) await new Promise(() => {}); // the queue gets no further
+    await new Promise((r) => setTimeout(r, 300)); // all ten are past the first check
+  };
+  const codes = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      fetch(relay.url('/api/claim'), { method: 'POST', body: JSON.stringify(proofFor(i + 1)) }).then((r) => r.status))
+  );
+  assert.equal(codes.filter((c) => c === 202).length, 3, codes.join()); // one in progress, two waiting
+  assert.equal(codes.filter((c) => c === 429).length, 7, codes.join());
+});

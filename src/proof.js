@@ -14,7 +14,7 @@ import {
   PROOF_EXPECTED_BYTES,
 } from './constants.js';
 
-const strip0x = (s) => (s.startsWith('0x') || s.startsWith('0X') ? s.slice(2) : s);
+const strip0x = (s) => s.trim().replace(/^0x/i, ''); // the CLI ignores surrounding spaces too
 const isPureHex = (s) => /^[0-9a-fA-F]*$/.test(s);
 
 /**

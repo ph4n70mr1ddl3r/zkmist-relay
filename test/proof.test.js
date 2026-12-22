@@ -165,3 +165,13 @@ test('objects in scalar fields are a validation error, not a crash', () => {
     assert.ok(v.errors.join().length < 2_000);
   }
 });
+
+test('spaces around hex values are ignored, like in the CLI', () => {
+  const pad = (v) => ` ${v}\n`;
+  const v = validateProofFile({
+    ...VALID,
+    proof: pad(VALID.proof), nullifier: pad(VALID.nullifier), recipient: pad(VALID.recipient), contractAddress: pad(VALID.contractAddress),
+  });
+  assert.equal(v.ok, true, v.errors?.join());
+  assert.deepEqual(v.claim, validateProofFile(VALID).claim);
+});
